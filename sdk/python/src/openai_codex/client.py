@@ -921,4 +921,4 @@ class CodexClient:
 
 
 def default_codex_home() -> str:
-    return str(Path.home() / ".codex")
+    return os.environ.get("CODEX_HOME") or str(Path.home() / ".codex_diy")

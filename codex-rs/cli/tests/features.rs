@@ -25,6 +25,32 @@ fn codex_command(codex_home: &Path) -> Result<assert_cmd::Command> {
     Ok(cmd)
 }
 
+// On Unix a child process can use a temporary HOME without changing the test user's profile.
+#[cfg(unix)]
+#[test]
+fn inherited_upstream_home_does_not_receive_cli_config_writes() -> Result<()> {
+    let profile = TempDir::new()?;
+    let upstream = profile.path().join(".codex");
+    std::fs::create_dir(&upstream)?;
+    let original = "model = 'upstream'\n";
+    std::fs::write(upstream.join("config.toml"), original)?;
+
+    codex_command(&upstream)?
+        .env("HOME", profile.path())
+        .current_dir(profile.path())
+        .args(["features", "disable", "shell_tool"])
+        .assert()
+        .success();
+
+    assert_eq!(
+        std::fs::read_to_string(upstream.join("config.toml"))?,
+        original
+    );
+    let diy_config = std::fs::read_to_string(profile.path().join(".codex_diy/config.toml"))?;
+    assert!(diy_config.contains("shell_tool = false"));
+    Ok(())
+}
+
 #[test]
 fn config_overrides_reject_new_fields_even_without_strict_config() -> Result<()> {
     for (config_override, ignored_path) in [

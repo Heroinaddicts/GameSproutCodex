@@ -8,6 +8,7 @@ use crate::loader::load_config_layers_state;
 use crate::loader::project_trust_key;
 use crate::loader::test_support::TestFileSystem;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_absolute_path::AbsolutePathBufGuard;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 use toml::Value as TomlValue;
@@ -149,6 +150,47 @@ async fn user_codex_home_is_not_a_project_layer() -> anyhow::Result<()> {
     std::fs::write(fixture.home.join("config.toml"), "model = 'user-model'\n")?;
     assert!(fixture.load().await?.is_projectless());
     Ok(())
+}
+
+#[test]
+fn upstream_user_config_is_skipped_but_repo_config_is_loaded() -> anyhow::Result<()> {
+    let mut fixture = Fixture::new()?;
+    let user_home = fixture.cwd.clone();
+    let repo = user_home.join("repo");
+    let upstream = user_home.join(".codex");
+    std::fs::create_dir(&upstream)?;
+    std::fs::write(upstream.join("config.toml"), "model = 'upstream'")?;
+    std::fs::create_dir_all(repo.join(".codex"))?;
+    std::fs::write(repo.join(".codex/config.toml"), "model = 'repo'")?;
+    let user_trust = TomlValue::String(project_trust_key(user_home.as_path()));
+    let repo_trust = TomlValue::String(project_trust_key(repo.as_path()));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    AbsolutePathBufGuard::with_home_directory(user_home.as_path(), || {
+        runtime.block_on(async {
+            for home in [user_home.join(".codex_diy"), fixture.home.clone()] {
+                std::fs::create_dir_all(&home)?;
+                std::fs::write(
+                    home.join("config.toml"),
+                    format!(
+                        "model = 'diy'\n\
+                         [projects.{user_trust}]\ntrust_level = 'trusted'\n\
+                         [projects.{repo_trust}]\ntrust_level = 'trusted'"
+                    ),
+                )?;
+                fixture.home = home;
+                fixture.cwd = user_home.clone();
+                let layers = fixture.load().await?;
+                assert!(layers.is_projectless());
+                assert_eq!(layers.effective_config()["model"].as_str(), Some("diy"));
+                fixture.cwd = repo.clone();
+                let layers = fixture.load().await?;
+                assert_eq!(layers.effective_config()["model"].as_str(), Some("repo"));
+            }
+            Ok(())
+        })
+    })
 }
 
 #[tokio::test]

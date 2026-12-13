@@ -211,7 +211,7 @@ fn prepare_path_env_var_with_aliases(
 /// `codex-linux-sandbox` we *directly* execute
 /// [`codex_linux_sandbox::run_main`] (which never returns). Otherwise we:
 ///
-/// 1.  Load `.env` values from `~/.codex/.env` before creating any threads.
+/// 1.  Load `.env` values from `$CODEX_HOME/.env` before creating any threads.
 /// 2.  Spawn a main runtime thread with a controlled stack size.
 /// 3.  Construct a Tokio multi-thread runtime.
 /// 4.  Capture the current executable path and derive the
@@ -230,6 +230,16 @@ where
     F: FnOnce(Arg0DispatchPaths) -> Fut + Send + 'static,
     Fut: Future<Output = anyhow::Result<()>>,
 {
+    // A parent running upstream Codex may pass its own home to this binary.
+    // Set the DIY home before starting threads so helpers inherit the same directory.
+    if let Some(home) = std::env::var_os("CODEX_HOME")
+        && codex_utils_home_dir::is_official_codex_home(Path::new(&home))
+    {
+        let home = codex_utils_home_dir::default_codex_home()?;
+        std::fs::create_dir_all(&home)?;
+        // SAFETY: arg0_dispatch_or_else runs during single-threaded process startup.
+        unsafe { std::env::set_var("CODEX_HOME", home.as_path()) };
+    }
     // Retain the TempDir so it exists for the lifetime of the invocation of
     // this executable. Admittedly, we could invoke `keep()` on it, but it
     // would be nice to avoid leaving temporary directories behind, if possible.
@@ -310,7 +320,7 @@ fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 
 const ILLEGAL_ENV_VAR_PREFIX: &str = "CODEX_";
 
-/// Load env vars from ~/.codex/.env.
+/// Load env vars from $CODEX_HOME/.env.
 ///
 /// Security: Do not allow `.env` files to create or modify any variables
 /// with names starting with `CODEX_`.

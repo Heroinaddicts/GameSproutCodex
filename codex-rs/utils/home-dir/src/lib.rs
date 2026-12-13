@@ -1,10 +1,38 @@
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_absolute_path::AbsolutePathBufGuard;
 use dirs::home_dir;
+use std::path::Path;
 use std::path::PathBuf;
+
+/// Identifies the upstream client's user directory, including aliases of an existing directory.
+pub fn is_official_codex_home(path: &Path) -> bool {
+    let Some(home) = AbsolutePathBufGuard::home_directory() else {
+        return false;
+    };
+    let official = home.join(".codex");
+    path == official.as_path()
+        || path.canonicalize().is_ok_and(|actual| {
+            official
+                .canonicalize()
+                .is_ok_and(|expected| actual == expected)
+        })
+}
+
+/// The DIY client's default state directory when the process has no home override.
+pub fn default_codex_home() -> std::io::Result<AbsolutePathBuf> {
+    let home = home_dir().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Could not find home directory",
+        )
+    })?;
+    AbsolutePathBuf::from_absolute_path(home.join(".codex_diy"))
+}
 
 /// Returns the path to the Codex configuration directory, which can be
 /// specified by the `CODEX_HOME` environment variable. If not set, defaults to
-/// `~/.codex`.
+/// `~/.codex_diy`.
+/// The DIY CLI redirects an upstream `~/.codex` override at process startup.
 ///
 /// - If `CODEX_HOME` is set, the value must exist and be a directory. The
 ///   value will be canonicalized and this function will Err otherwise.
@@ -49,28 +77,40 @@ fn find_codex_home_from_env(codex_home_env: Option<&str>) -> std::io::Result<Abs
                 AbsolutePathBuf::from_absolute_path(canonical)
             }
         }
-        None => {
-            let mut p = home_dir().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "Could not find home directory",
-                )
-            })?;
-            p.push(".codex");
-            AbsolutePathBuf::from_absolute_path(p)
-        }
+        None => default_codex_home(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::find_codex_home_from_env;
+    use super::is_official_codex_home;
     use codex_utils_absolute_path::AbsolutePathBuf;
+    use codex_utils_absolute_path::AbsolutePathBufGuard;
     use dirs::home_dir;
     use pretty_assertions::assert_eq;
     use std::fs;
     use std::io::ErrorKind;
     use tempfile::TempDir;
+
+    #[test]
+    fn only_the_upstream_user_directory_is_reserved() -> std::io::Result<()> {
+        let profile = TempDir::new()?;
+        let official = profile.path().join(".codex");
+        let custom = profile.path().join("other");
+        let repo = profile.path().join("repo");
+        fs::create_dir(&official)?;
+        fs::create_dir(&custom)?;
+        fs::create_dir_all(repo.join(".codex"))?;
+        AbsolutePathBufGuard::with_home_directory(profile.path(), || {
+            assert!(is_official_codex_home(&official));
+            assert!(is_official_codex_home(&custom.join("..").join(".codex")));
+            assert!(!is_official_codex_home(&custom));
+            assert!(!is_official_codex_home(&repo.join(".codex")));
+            assert!(!is_official_codex_home(&profile.path().join(".codex_diy")));
+        });
+        Ok(())
+    }
 
     #[test]
     fn find_codex_home_env_missing_path_is_fatal() {
@@ -127,7 +167,7 @@ mod tests {
         let resolved =
             find_codex_home_from_env(/*codex_home_env*/ None).expect("default CODEX_HOME");
         let mut expected = home_dir().expect("home dir");
-        expected.push(".codex");
+        expected.push(".codex_diy");
         let expected = AbsolutePathBuf::from_absolute_path(expected).expect("absolute home");
         assert_eq!(resolved, expected);
     }
