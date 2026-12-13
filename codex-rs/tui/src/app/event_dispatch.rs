@@ -189,6 +189,7 @@ impl App {
                     | AppEvent::ThreadNameSaved { .. }
                     | AppEvent::ArchiveFinished { .. }
                     | AppEvent::OpenAgentsOverview
+                    | AppEvent::OpenAgentsOverviewFromKey(_)
                     | AppEvent::ShowMoreAgentsOverview
                     | AppEvent::AgentsOverviewGroupsUpdated
                     | AppEvent::AgentsOverviewThreadsLoaded { .. }
@@ -924,7 +925,7 @@ impl App {
                     let fork = app_server.fork_thread_at(
                         &self.local_settings,
                         fork_config,
-                        app_server.uses_remote_workspace().then(|| self.chat_widget.session_workspace_roots()),
+                        self.chat_widget.fork_parent_permissions().as_ref().filter(|_| !from_locked_thread),
                         thread_id,
                         /*last_turn_id*/ None,
                         /*before_turn_id*/ None,
@@ -3608,6 +3609,14 @@ impl App {
             }
             AppEvent::Dot(_) => unreachable!("Dot events have a separate dispatch path"),
             AppEvent::OpenAgentsOverview => self.open_agents_overview(app_server),
+            AppEvent::GuardAgentsTaskKey(key) => {
+                self.chat_widget.set_view_transition_key_guard(
+                    crate::activation_key_guard::ActivationKeyGuard::for_task_action(key, std::time::Instant::now()),
+                );
+            }
+            AppEvent::OpenAgentsOverviewFromKey(key) => {
+                self.open_agents_overview_from_key(app_server, key);
+            }
             AppEvent::SearchAgentsOverview(id, limit) => {
                 self.search_agents_overview(tui.frame_requester(), app_server, id, limit);
             }
