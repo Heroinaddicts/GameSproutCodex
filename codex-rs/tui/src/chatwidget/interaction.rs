@@ -343,6 +343,14 @@ impl ChatWidget {
                 kind: KeyEventKind::Press,
                 ..
             } if modifiers.contains(KeyModifiers::CONTROL) && c.eq_ignore_ascii_case(&'c') => {
+                if self.active_view_is(crate::bottom_pane::ARCHIVE_CONFIRMATION_VIEW_ID) {
+                    self.set_view_transition_key_guard(
+                        crate::activation_key_guard::ActivationKeyGuard::for_task_action(
+                            KeyBinding::from_event(key_event),
+                            Instant::now(),
+                        ),
+                    );
+                }
                 self.on_ctrl_c();
                 return KeyEventAction::None;
             }
@@ -595,8 +603,17 @@ impl ChatWidget {
         self.bottom_pane.shortcut_overlay_visible()
     }
 
-    pub(crate) fn handle_shortcut_view_key(&mut self, key: KeyEvent) -> bool {
-        self.bottom_pane.handle_shortcut_view_key(key)
+    pub(crate) fn shortcut_guide_is_keyboard(&self) -> bool {
+        self.bottom_pane.shortcut_guide_is_keyboard()
+    }
+
+    pub(crate) fn handle_shortcut_guide_event(
+        &mut self,
+        event: &crate::tui::TuiEvent,
+        guide_owns_input: bool,
+    ) -> bool {
+        self.bottom_pane
+            .handle_shortcut_guide_event(event, guide_owns_input)
     }
 
     pub(crate) fn no_modal_or_popup_active(&self) -> bool {

@@ -145,6 +145,10 @@ impl App {
         }
         let owner = session.backend_id();
 
+        // Parked agents need their root's acknowledgment. Defer this sweep to ordinary navigation.
+        if self.agents_overview.cloud_rows.switching.strong_count() > 0 {
+            return;
+        }
         // Keep the newest idle root and its agents warm. Never evict active work.
         let mut idle = Vec::new();
         let mut agents = Vec::new();
@@ -273,6 +277,7 @@ pub(super) struct BackendThreads {
     /// In-flight remote selections; confirmed settings live in each task's server snapshot.
     pub(super) pending_server_profiles: HashMap<ThreadId, PermissionProfileSelection>,
     pub(super) rename_errors: HashMap<ThreadKey, String>,
+    pub(super) pending_feedback: HashMap<ThreadKey, Vec<Box<dyn HistoryCell>>>,
     pub(super) renames:
         HashMap<ThreadKey, (super::RenameOrigin, crate::reactive::edits::Edits<String>)>,
     pub(super) side_threads: HashMap<ThreadId, SideThreadState>,
@@ -454,6 +459,9 @@ impl App {
         let mut live = std::borrow::Cow::Borrowed(notification);
         if affects_stream && let Some(parked) = self.threads.parked_stores.get(&key) {
             let store = parked.store.lock().await;
+            if store.replays_discarded_fragment(notification) {
+                return;
+            }
             if store.preloaded && store.repeats_cloud_history(live.to_mut()) {
                 return;
             }
