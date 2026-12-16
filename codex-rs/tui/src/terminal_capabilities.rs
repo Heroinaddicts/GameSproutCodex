@@ -24,6 +24,7 @@ use codex_terminal_detection::terminal_info;
 use std::io::IsTerminal;
 
 pub use codex_terminal_detection::StdoutColorLevel;
+pub(crate) use codex_terminal_detection::is_ssh_session;
 pub use codex_terminal_detection::stdout_color_level;
 pub(crate) use codex_terminal_detection::terminal_color_level;
 pub(crate) use codex_terminal_detection::user_agent;
@@ -49,13 +50,17 @@ pub(crate) fn needs_image_paste_worker() -> bool {
     is_wsl_session()
 }
 
-pub(crate) fn is_ssh_session() -> bool {
-    std::env::var_os("SSH_TTY").is_some() || std::env::var_os("SSH_CONNECTION").is_some()
-}
-
 /// A forwarded terminal can be controlling a different desktop from the one running Codex.
 pub(crate) fn can_use_local_desktop() -> bool {
-    cfg!(target_os = "macos")
+    #[cfg(target_os = "linux")]
+    if is_wsl_session()
+        || ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none_or(|v| v.is_empty()))
+    {
+        return false;
+    }
+    cfg!(any(target_os = "macos", target_os = "linux", windows))
         && std::io::stdin().is_terminal()
         && direct_stdout()
         && local_desktop_session()
@@ -63,14 +68,30 @@ pub(crate) fn can_use_local_desktop() -> bool {
 
 fn local_desktop_session() -> bool {
     let terminal = terminal_info();
+    let identified = terminal.name != TerminalName::Unknown;
+    #[cfg(windows)]
+    let identified = identified || {
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        // A real console can have no TERM metadata. Pseudoconsoles have a hidden window.
+        // SAFETY: both calls query the current console and transfer no ownership.
+        unsafe { IsWindowVisible(GetConsoleWindow()) != 0 }
+    };
     // Use this pane's launch environment. A local Rex server may also have
     // unrelated remote connections, and clients can attach after startup.
     let remote_rex = std::env::var("REX_SERVER").is_ok_and(|server| {
         server.contains(':') && !server.starts_with("unix://") && !server.starts_with('/')
     });
-    !matches!(terminal.name, TerminalName::Unknown | TerminalName::Dumb)
+    identified
+        && terminal.name != TerminalName::Dumb
         && !remote_rex
-        && !terminal.is_vscode_dev_container()
+        && direct_file_session(&terminal)
+}
+
+// The desktop and the pane can be on different hosts. Both actions require that
+// the pane and Codex share a filesystem, even when Rex handles the click.
+fn direct_file_session(terminal: &TerminalInfo) -> bool {
+    !terminal.is_vscode_dev_container()
         && !attachable_session()
         && !is_tmux_session()
         && !zellij_session()
@@ -78,7 +99,7 @@ fn local_desktop_session() -> bool {
             .iter()
             .all(|key| std::env::var_os(key).is_none())
         && is_direct_local_terminal(
-            &terminal,
+            terminal,
             std::env::var("TERM").ok().as_deref(),
             is_ssh_session(),
         )
@@ -146,6 +167,19 @@ fn direct_terminal_name() -> Option<TerminalName> {
     let terminal = terminal_info();
     (direct_stdout() && is_direct_terminal(&terminal, std::env::var("TERM").ok().as_deref()))
         .then_some(terminal.name)
+}
+
+/// In a native Rex pane the client resolves file URLs against the pane's host.
+/// A nested SSH shell may describe a different filesystem.
+pub(crate) fn supports_rex_file_links() -> bool {
+    direct_stdout() && rex_file_link_session()
+}
+
+fn rex_file_link_session() -> bool {
+    let terminal = terminal_info();
+    terminal.name == TerminalName::Rex
+        && std::env::var_os("REX_BLOCK").is_some_and(|block| !block.is_empty())
+        && direct_file_session(&terminal)
 }
 
 /// Only a local foreground terminal can associate a resume report with this PID.

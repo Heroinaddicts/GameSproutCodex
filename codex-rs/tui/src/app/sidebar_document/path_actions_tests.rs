@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::*;
+#[cfg(not(windows))]
 use crate::sidebar_file::Viewer;
 use pretty_assertions::assert_eq;
 use tokio::sync::oneshot;
@@ -78,6 +79,7 @@ fn dismissal_keeps_copy_feedback_without_reopening_the_path() {
     ));
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn local_media_keeps_click_targets_when_shortcuts_conflict() -> color_eyre::Result<()> {
     let video = tempfile::Builder::new().suffix(" sample.webm").tempfile()?;
@@ -101,6 +103,13 @@ async fn local_media_keeps_click_targets_when_shortcuts_conflict() -> color_eyre
         |_| true,
         HintFocus::Active,
     );
+    #[cfg(target_os = "linux")]
+    insta::assert_snapshot!(ratatui::text::Text::from(narrow).to_string(), @"
+    esc close · o open with…
+    f show in folder · c copy path
+    p show path
+    ");
+    #[cfg(not(target_os = "linux"))]
     insta::assert_snapshot!(ratatui::text::Text::from(narrow).to_string(), @"
     esc close · Request sent
     o open in Preview
@@ -146,6 +155,9 @@ async fn local_media_keeps_click_targets_when_shortcuts_conflict() -> color_eyre
         );
         ratatui::text::Text::from(lines).to_string()
     };
+    #[cfg(target_os = "linux")]
+    insta::assert_snapshot!(footer(&mut actions, &keys, HintFocus::Active), @"esc close · o open with… · f show in folder · c copy path · p show path");
+    #[cfg(not(target_os = "linux"))]
     insta::assert_snapshot!(footer(&mut actions, &keys, HintFocus::Active), @"esc close · o open · f show in Finder · c copy path · p show path");
     actions.scroll = Some(0);
     insta::assert_snapshot!(footer(&mut actions, &keys, HintFocus::Active), @"p/esc hide path · c copy path");
@@ -160,8 +172,12 @@ async fn local_media_keeps_click_targets_when_shortcuts_conflict() -> color_eyre
     assert_eq!(actions.desktop_key(repeat, &keys), None);
     keys.pager.find = vec![plain(KeyCode::Char('o'))];
     assert_eq!(actions.desktop_key(key('o'), &keys), None);
+    #[cfg(target_os = "linux")]
+    insta::assert_snapshot!(footer(&mut actions, &keys, HintFocus::Inactive), @"open with… · show in folder · copy path · show path");
+    #[cfg(not(target_os = "linux"))]
     insta::assert_snapshot!(footer(&mut actions, &keys, HintFocus::Inactive), @"open · show in Finder · copy path · show path");
-    assert_eq!(actions.targets[0], (open, Rect::new(2, 6, 4, 1)));
+    let width = if cfg!(target_os = "linux") { 10 } else { 4 };
+    assert_eq!(actions.targets[0], (open, Rect::new(2, 6, width, 1)));
     let (tx, rx) = oneshot::channel();
     actions.desktop = DesktopRequest::Pending {
         deadline: Instant::now(),
@@ -257,6 +273,20 @@ async fn image_actions_fit_the_remaining_rows() -> color_eyre::Result<()> {
     };
     actions.set_local_file(Some(file));
     let normal = render(&mut actions, 46, 10);
+    #[cfg(target_os = "linux")]
+    insta::assert_snapshot!(normal, @"
+    |
+    |
+    |  Image preview unavailable in this terminal
+    |
+    |
+    |                 Open with…
+    |
+    |               Show in folder
+    |
+    |
+    ");
+    #[cfg(not(target_os = "linux"))]
     insta::assert_snapshot!(normal, @"
     |
     |
@@ -274,6 +304,19 @@ async fn image_actions_fit_the_remaining_rows() -> color_eyre::Result<()> {
     assert!(tall.starts_with(&normal));
     assert_eq!(actions.targets, targets);
     let narrow = render(&mut actions, 34, 9);
+    #[cfg(target_os = "linux")]
+    insta::assert_snapshot!(narrow, @"
+    |
+    |
+    |    Image preview unavailable
+    |         in this terminal
+    |
+    |
+    |           Open with…
+    |
+    |         Show in folder
+    ");
+    #[cfg(not(target_os = "linux"))]
     insta::assert_snapshot!(narrow, @"
     |
     |
@@ -298,6 +341,15 @@ async fn image_actions_fit_the_remaining_rows() -> color_eyre::Result<()> {
             ),
         ]
     );
+    #[cfg(target_os = "linux")]
+    insta::assert_snapshot!(render(&mut actions, 34, 5), @"
+    |    Image preview unavailable
+    |         in this terminal
+    |
+    |           Open with…
+    |         Show in folder
+    ");
+    #[cfg(not(target_os = "linux"))]
     insta::assert_snapshot!(render(&mut actions, 34, 5), @"
     |    Image preview unavailable
     |         in this terminal
@@ -319,5 +371,39 @@ async fn image_actions_fit_the_remaining_rows() -> color_eyre::Result<()> {
     actions.set_local_file(/*file*/ None);
     let _ = render(&mut actions, 34, 9);
     assert!(actions.targets.is_empty());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_files_use_notepad_only_for_text_and_reject_replacements() -> color_eyre::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("release notes.txt");
+    let uri = PathUri::from_host_native_path(&path)?;
+    std::fs::write(&path, "one")?;
+    let original = LocalFile::inspect(&uri).await.expect("text");
+    let mut actions = PathActions::default();
+    actions.set_local_file(Some(original));
+    let lines = actions.footer_lines(
+        Vec::new(),
+        Rect::new(0, 0, 45, 3),
+        usize::from(actions.footer_limit()),
+        available(&RuntimeKeymap::defaults()),
+        HintFocus::Active,
+    );
+    insta::assert_snapshot!(ratatui::text::Text::from(lines).to_string(), @"
+    o open in Notepad · f show in Explorer
+    c copy path · p show path
+    ");
+    let next = dir.path().join("sample.cmd");
+    std::fs::write(&next, "two")?;
+    let command = PathUri::from_host_native_path(&next)?;
+    assert_eq!(
+        LocalFile::inspect(&command).await.expect("file").viewer,
+        None
+    );
+    std::fs::rename(next, path)?;
+    assert_ne!(LocalFile::inspect(&uri).await, Some(original));
     Ok(())
 }

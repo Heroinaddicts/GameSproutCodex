@@ -283,6 +283,7 @@ mod replay_filter;
 mod resize_reflow;
 mod resume_config;
 mod resume_preparation;
+mod rex_links;
 mod right_click_paste;
 mod root_view;
 mod status_line_settings;
@@ -771,6 +772,8 @@ enum RuntimePolicyOverrideScope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuntimePermissionProfileTurnOverride {
+    /// Keep the launch definition for directory checks without replaying it on a turn.
+    DirectoryGuard,
     Preserve,
     LegacySandbox,
 }

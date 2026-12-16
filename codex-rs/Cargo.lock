@@ -2933,6 +2933,7 @@ dependencies = [
  "codex-plugin-host",
  "codex-protocol",
  "codex-utils-audio",
+ "codex-utils-json-equality",
  "codex-utils-output-truncation",
  "codex-utils-string",
  "deno_core_icudata",
@@ -4922,6 +4923,7 @@ dependencies = [
  "codex-utils-absolute-path",
  "codex-utils-cached-str",
  "codex-utils-image",
+ "codex-utils-json-equality",
  "codex-utils-model-facing-id",
  "codex-utils-path-uri",
  "codex-utils-redacted-string",
@@ -5846,6 +5848,15 @@ dependencies = [
  "png",
  "thiserror 2.0.18",
  "tokio",
+]
+
+[[package]]
+name = "codex-utils-json-equality"
+version = "0.0.0"
+dependencies = [
+ "pretty_assertions",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -14017,8 +14028,8 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.12.1"
-source = "git+https://github.com/modelcontextprotocol/rust-sdk?rev=f68d901718a0df0d05ac8d205bc883d93f09aa3e#f68d901718a0df0d05ac8d205bc883d93f09aa3e"
+version = "3.14.0"
+source = "git+https://github.com/modelcontextprotocol/rust-sdk?rev=3a03a8418e431cea9329c0956e4f680c99e6047b#3a03a8418e431cea9329c0956e4f680c99e6047b"
 dependencies = [
  "async-trait",
  "base64 0.23.0",
@@ -14041,6 +14052,7 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2 0.11.0",
  "sse-stream",
  "thiserror 2.0.18",
@@ -14057,8 +14069,8 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.12.1"
-source = "git+https://github.com/modelcontextprotocol/rust-sdk?rev=f68d901718a0df0d05ac8d205bc883d93f09aa3e#f68d901718a0df0d05ac8d205bc883d93f09aa3e"
+version = "3.14.0"
+source = "git+https://github.com/modelcontextprotocol/rust-sdk?rev=3a03a8418e431cea9329c0956e4f680c99e6047b#3a03a8418e431cea9329c0956e4f680c99e6047b"
 dependencies = [
  "darling 0.24.0",
  "proc-macro2",

@@ -185,6 +185,9 @@ enum Subcommand {
     Completion(CompletionCommand),
 
     /// Update Codex to the latest version.
+    ///
+    /// If automatic updates are enabled, this also updates the managed background
+    /// server. Restarting the server may interrupt active or queued work.
     Update,
 
     /// Diagnose local Codex installation, config, auth, and runtime health.
@@ -306,6 +309,9 @@ struct DebugModelsCommand {
 
 #[derive(Debug, Parser)]
 struct ReviewCommand {
+    #[clap(flatten)]
+    conversation: codex_exec::ConversationOptions,
+
     /// Error out when config.toml contains fields that are not recognized by this version of Codex.
     #[arg(long = "strict-config", default_value_t = false)]
     strict_config: bool,
@@ -876,9 +882,10 @@ fn resolve_windows_update_command_from_path(
         .ok_or_else(|| anyhow::anyhow!("could not find update command `{command}` on PATH"))
 }
 
-fn run_update_command() -> anyhow::Result<()> {
+async fn run_update_command(root_config_overrides: &CliConfigOverrides) -> anyhow::Result<()> {
     #[cfg(debug_assertions)]
     {
+        let _ = root_config_overrides;
         anyhow::bail!(
             "`codex update` is not available in debug builds. Install a release build of Codex to use this command."
         );
@@ -891,8 +898,55 @@ fn run_update_command() -> anyhow::Result<()> {
                 "Could not detect the Codex installation method. Please update manually: https://developers.openai.com/codex/cli/"
             );
         };
-        run_update_action(action, /*cli_executable*/ None)
+        update_cli_and_daemon(action, root_config_overrides).await
     }
+}
+
+#[cfg(any(not(debug_assertions), all(test, unix)))]
+async fn update_cli_and_daemon(
+    action: UpdateAction,
+    root_config_overrides: &CliConfigOverrides,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    // A replacement server would inherit this invocation's executor and credentials.
+    let pending = if codex_login::is_workload_identity_selected() {
+        eprintln!(
+            "Skipping the background server update because this shell uses workload identity."
+        );
+        Ok(None)
+    } else if codex_login::read_codex_access_token_from_env().is_some() {
+        eprintln!("Skipping the background server update because CODEX_ACCESS_TOKEN is set.");
+        Ok(None)
+    } else if std::env::var_os(codex_exec_server::CODEX_EXEC_SERVER_URL_ENV_VAR).is_some() {
+        eprintln!("Skipping the background server update because CODEX_EXEC_SERVER_URL is set.");
+        Ok(None)
+    } else {
+        // A standalone CLI update can replace a legacy daemon's pin marker.
+        codex_app_server_daemon::CliUpdate::pending().await
+    };
+    run_update_action(action, /*cli_executable*/ None)?;
+    async {
+        let Some(update) = pending? else {
+            return Ok::<_, anyhow::Error>(());
+        };
+        eprintln!("Updating the background server...");
+        let cli_overrides = root_config_overrides
+            .parse_overrides()
+            .map_err(anyhow::Error::msg)?;
+        let config = ConfigBuilder::default()
+            .without_project_context()
+            .cli_overrides(cli_overrides)
+            .build()
+            .await?;
+        let factory = updater_http_client_factory(Ok(config))?;
+        if let Some(output) = update.run(factory).await? {
+            println!("{}", output.message);
+        }
+        Ok(())
+    }
+    .await
+    .context("CLI update succeeded, but the background server update failed. Run `codex app-server daemon update` or use `/daemon` in Codex to retry. If the server failed to restart, run `codex app-server daemon start`.")
 }
 
 fn run_execpolicycheck(cmd: ExecPolicyCheckCommand) -> anyhow::Result<()> {
@@ -1265,6 +1319,7 @@ async fn dispatch_cli(
             }
         }
         Some(Subcommand::Review(ReviewCommand {
+            conversation,
             strict_config,
             trust,
             args: review_args,
@@ -1279,6 +1334,7 @@ async fn dispatch_cli(
                 .shared
                 .inherit_exec_root_options(&interactive.shared);
             exec_cli.command = Some(ExecCommand::Review(review_args));
+            exec_cli.conversation = conversation;
             exec_cli.trust = trust;
             exec_cli.strict_config = strict_config || root_strict_config;
             prepend_config_flags(
@@ -1357,6 +1413,7 @@ async fn dispatch_cli(
                 root_remote_auth_token_env.as_deref(),
                 subcommand.as_ref(),
             )?;
+            let loader_overrides = LoaderOverrides::default();
             if startup_config.print_startup_config || startup_config.startup_oauth {
                 anyhow::ensure!(
                     subcommand.is_none(),
@@ -1365,7 +1422,7 @@ async fn dispatch_cli(
                 codex_app_server::print_startup_config(
                     arg0_paths,
                     server_validation.map(|()| root_config_overrides),
-                    LoaderOverrides::default(),
+                    loader_overrides,
                     strict_config,
                     startup_config,
                 )
@@ -1413,7 +1470,7 @@ async fn dispatch_cli(
                     let exit = codex_app_server::run_main_with_transport_options(
                         arg0_paths.clone(),
                         root_config_overrides,
-                        LoaderOverrides::default(),
+                        loader_overrides,
                         strict_config,
                         analytics_default_enabled,
                         transport,
@@ -1832,7 +1889,7 @@ async fn dispatch_cli(
                 root_remote_auth_token_env.as_deref(),
                 "update",
             )?;
-            run_update_command()?;
+            run_update_command(&root_config_overrides).await?;
         }
         Some(Subcommand::Doctor(doctor_cli)) => {
             reject_remote_mode_for_subcommand(
@@ -2007,7 +2064,11 @@ async fn dispatch_cli(
                 let mut rows = Vec::with_capacity(FEATURES.len());
                 let mut name_width = 0;
                 let mut stage_width = 0;
+                let policy = config.features.feature_policy();
                 for def in FEATURES {
+                    if !policy.allows_audience(def.audience) {
+                        continue;
+                    }
                     let name = def.key;
                     let stage = stage_str(def.stage);
                     let enabled = config.features.enabled(def.id);
@@ -2075,6 +2136,11 @@ fn profile_v2_for_subcommand<'a>(
 
 async fn enable_feature_in_config(feature: &str) -> anyhow::Result<()> {
     FeatureToggles::validate_feature(feature)?;
+    if let Some(id) = codex_features::feature_for_key(feature)
+        && !codex_features::FeaturePolicy::default().allows(id)
+    {
+        anyhow::bail!("Cannot enable `features.{feature}` under the current feature policy.");
+    }
     let codex_home = find_codex_home()?;
     ConfigEditsBuilder::new(&codex_home)
         .set_feature_enabled(feature, /*enabled*/ true)
@@ -2604,8 +2670,11 @@ async fn run_interactive_tui(
         }
     }
     let start_tui = || {
+        let attempt = interactive.clone();
+        // Only a local database failure can retry, after the TUI has flushed its warning.
+        interactive.skip_migration_hint = true;
         codex_tui::run_main(
-            interactive.clone(),
+            attempt,
             arg0_paths.clone(),
             codex_config::LoaderOverrides::default(),
             remote_endpoint.clone(),
