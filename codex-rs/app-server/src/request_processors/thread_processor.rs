@@ -1438,6 +1438,7 @@ impl ThreadRequestProcessor {
             mut developer_instructions,
             dynamic_tools,
             isolated_dynamic_tools,
+            isolated_parent,
             selected_capability_roots,
             mock_experimental_field: _mock_experimental_field,
             experimental_raw_events,
@@ -1452,6 +1453,24 @@ impl ThreadRequestProcessor {
             daybreak_program_propagation_enrolled,
             environments,
         } = params;
+        let parent = if let Some(parent) = isolated_parent {
+            let id = ThreadId::from_string(&parent.thread_id)
+                .map_err(|_| invalid_request("invalid isolated parent thread"))?;
+            if !isolated_dynamic_tools
+                || ephemeral != Some(true)
+                || parent.turn_id.is_empty()
+                || !self
+                    .thread_state_manager
+                    .subscribed_connection_ids(id)
+                    .await
+                    .contains(&request_id.connection_id)
+            {
+                return Err(invalid_request("isolated child requires a subscribed parent"));
+            }
+            Some((id, parent.turn_id))
+        } else {
+            None
+        };
         let explicit_instructions = if isolated_dynamic_tools {
             let (Some(base), Some(developer)) =
                 (base_instructions.take(), developer_instructions.take())
@@ -1537,6 +1556,7 @@ impl ThreadRequestProcessor {
                 typesafe_overrides,
                 dynamic_tools,
                 explicit_instructions,
+                parent,
                 selected_capability_roots.unwrap_or_default(),
                 history_mode.map(Into::into),
                 session_start_source,
@@ -1629,6 +1649,7 @@ impl ThreadRequestProcessor {
         typesafe_overrides: ConfigOverrides,
         dynamic_tools: Option<Vec<DynamicToolSpec>>,
         explicit_instructions: Option<ExplicitSessionInstructions>,
+        parent: Option<(ThreadId, String)>,
         selected_capability_roots: Vec<SelectedCapabilityRoot>,
         history_mode: Option<ThreadHistoryMode>,
         session_start_source: Option<codex_app_server_protocol::ThreadStartSource>,
@@ -1814,33 +1835,38 @@ impl ThreadRequestProcessor {
             .try_add_connection_to_thread(thread_id, request_id.connection_id)
             .await;
         let create_thread_started_at = std::time::Instant::now();
-        let new_thread = listener_task_context
-            .thread_manager
-            .start_thread(StartThreadOptions {
-                allow_provider_model_fallback,
-                initial_history: match session_start_source
-                    .unwrap_or(codex_app_server_protocol::ThreadStartSource::Startup)
-                {
-                    codex_app_server_protocol::ThreadStartSource::Startup => InitialHistory::New,
-                    codex_app_server_protocol::ThreadStartSource::Clear => InitialHistory::Cleared,
-                },
-                history_mode,
-                thread_source,
-                dynamic_tools,
-                metrics_service_name: service_name,
-                parent_trace: request_trace,
-                environments: Some(environment_requests),
-                prevent_daybreak_program_propagation_enrollment:
-                    daybreak_program_propagation_enrolled == Some(false),
-                client_mcp_extensions,
-                ..start_options
-            })
-            .instrument(tracing::info_span!(
-                "app_server.thread_start.create_thread",
-                otel.name = "app_server.thread_start.create_thread",
-                thread_start.dynamic_tool_count = dynamic_tool_count,
-            ))
-            .await;
+        let options = StartThreadOptions {
+            allow_provider_model_fallback,
+            initial_history: match session_start_source
+                .unwrap_or(codex_app_server_protocol::ThreadStartSource::Startup)
+            {
+                codex_app_server_protocol::ThreadStartSource::Startup => InitialHistory::New,
+                codex_app_server_protocol::ThreadStartSource::Clear => InitialHistory::Cleared,
+            },
+            history_mode,
+            thread_source,
+            dynamic_tools,
+            metrics_service_name: service_name,
+            parent_trace: request_trace,
+            environments: Some(environment_requests),
+            prevent_daybreak_program_propagation_enrollment:
+                daybreak_program_propagation_enrolled == Some(false),
+            client_mcp_extensions,
+            ..start_options
+        };
+        let manager = &listener_task_context.thread_manager;
+        let new_thread = async {
+            match parent {
+                Some((id, turn)) => manager.start_isolated_child(id, &turn, options).await,
+                None => manager.start_thread(options).await,
+            }
+        }
+        .instrument(tracing::info_span!(
+            "app_server.thread_start.create_thread",
+            otel.name = "app_server.thread_start.create_thread",
+            thread_start.dynamic_tool_count = dynamic_tool_count,
+        ))
+        .await;
         let NewThread {
             thread_id, thread, ..
         } = match new_thread {

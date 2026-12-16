@@ -513,6 +513,186 @@ async fn idle_queue_dispatch_preserves_client_id() -> Result<()> {
 }
 
 #[tokio::test]
+async fn manual_queue_survives_shutdown_before_the_first_turn() -> Result<()> {
+    let server = create_mock_responses_server_sequence(Vec::new()).await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri()).write(home.path())?;
+    let launch = || {
+        TestAppServer::builder()
+            .with_codex_home(home.path())
+            .without_managed_config()
+            .with_env_overrides(&[("GAMESPROUT_CODEX_QUEUE_MODE", Some("manual"))])
+            .build_initialized()
+    };
+    let mut first = launch().await?;
+    let thread_id = first
+        .start_thread(ThreadStartParams::default())
+        .await?
+        .thread
+        .id;
+    assert!(list_queue(&mut first, &thread_id).await?.manual_start);
+    let queued = queue_item(&mut first, submission(&thread_id, "first message")).await?;
+    assert_eq!(queued.input, vec![text("first message")]);
+    drop(first);
+
+    // No turn was started to materialize history. Cold admission must work
+    // before a resume, without ever sending the pending message to the model.
+    let mut app = launch().await?;
+    let page = list_queue(&mut app, &thread_id).await?;
+    assert!(page.manual_start);
+    assert_eq!(page.data, vec![queued.clone()]);
+    let deleted: ThreadQueueDeleteResponse = app
+        .request(|request_id| ClientRequest::ThreadQueueDelete {
+            request_id,
+            params: ThreadQueueDeleteParams {
+                thread_id: thread_id.clone(),
+                queued_submission_id: queued.id,
+            },
+        })
+        .await?;
+    assert!(deleted.deleted);
+    assert!(list_queue(&mut app, &thread_id).await?.data.is_empty());
+    drop(app);
+    let requests = server
+        .received_requests()
+        .await
+        .context("mock request capture unavailable")?;
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.url.path().ends_with("/responses"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_queue_requires_one_bound_start_even_after_cold_resume() -> Result<()> {
+    let server = create_mock_responses_server_sequence(vec![
+        create_final_assistant_message_sse_response("seeded")?,
+        create_final_assistant_message_sse_response("explicitly started")?,
+    ])
+    .await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri()).write(home.path())?;
+    let launch = || {
+        TestAppServer::builder()
+            .with_codex_home(home.path())
+            .without_managed_config()
+            .with_env_overrides(&[("GAMESPROUT_CODEX_QUEUE_MODE", Some("manual"))])
+            .build_initialized()
+    };
+    let mut first = launch().await?;
+    let thread_id = first
+        .start_thread(ThreadStartParams::default())
+        .await?
+        .thread
+        .id;
+    let _: TurnStartResponse = first
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: TurnStartParams {
+                thread_id: thread_id.clone(),
+                input: vec![text("materialize this thread")],
+                ..Default::default()
+            },
+        })
+        .await?;
+    let _: TurnCompletedNotification =
+        timeout(READ_TIMEOUT, first.read_notification("turn/completed")).await??;
+    assert!(list_queue(&mut first, &thread_id).await?.manual_start);
+    let queued = queue_item(&mut first, submission(&thread_id, "manual only")).await?;
+    assert_eq!(
+        list_queue(&mut first, &thread_id).await?.data,
+        vec![queued.clone()]
+    );
+    drop(first);
+
+    let mut app = launch().await?;
+    let resume = app
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread_id.clone(),
+            exclude_turns: true,
+            ..Default::default()
+        })
+        .await?;
+    let response: ThreadResumeResponse = timeout(READ_TIMEOUT, app.read_response(resume)).await??;
+    assert!(response.thread.turns.is_empty());
+    let page = list_queue(&mut app, &thread_id).await?;
+    assert!(page.manual_start);
+    assert_eq!(page.data, vec![queued.clone()]);
+    let params = json!({
+        "threadId": thread_id,
+        "queuedSubmissionId": queued.id,
+        "turn": {
+            "threadId": thread_id, "input": [],
+            "clientUserMessageId": queued.client_user_message_id,
+            "approvalPolicy": "never",
+        }
+    });
+    for (field, value) in [
+        ("threadId", json!("wrong-thread")),
+        ("clientUserMessageId", json!("wrong-client")),
+        ("input", json!([text("replacement")])),
+    ] {
+        let mut invalid = params.clone();
+        invalid["turn"][field] = value;
+        let id = app
+            .send_raw_request("thread/queue/start", Some(invalid))
+            .await?;
+        let _: JSONRPCError = timeout(
+            READ_TIMEOUT,
+            app.read_stream_until_error_message(RequestId::Integer(id)),
+        )
+        .await??;
+        assert_eq!(
+            list_queue(&mut app, &thread_id).await?.data,
+            vec![queued.clone()]
+        );
+    }
+    let start = app
+        .send_raw_request("thread/queue/start", Some(params.clone()))
+        .await?;
+    let started: ThreadQueueStartResponse = timeout(READ_TIMEOUT, app.read_response(start)).await??;
+    assert_eq!(started.turn.client_turn_id, Some(queued.id.clone()));
+    let item: ItemStartedNotification =
+        timeout(READ_TIMEOUT, app.read_notification("item/started")).await??;
+    let ThreadItemPayload::UserMessage {
+        client_id, content, ..
+    } = item.item.payload
+    else {
+        anyhow::bail!("missing queued user message");
+    };
+    assert_eq!(client_id, Some(queued.client_user_message_id));
+    assert_eq!(content, vec![text("manual only")]);
+    let done: TurnCompletedNotification =
+        timeout(READ_TIMEOUT, app.read_notification("turn/completed")).await??;
+    assert_eq!(done.turn.id, started.turn.id);
+    assert_eq!(done.turn.status, TurnStatus::Completed);
+    assert!(list_queue(&mut app, &thread_id).await?.data.is_empty());
+    let duplicate = app
+        .send_raw_request("thread/queue/start", Some(params))
+        .await?;
+    let _: JSONRPCError = timeout(
+        READ_TIMEOUT,
+        app.read_stream_until_error_message(RequestId::Integer(duplicate)),
+    )
+    .await??;
+    let requests = server
+        .received_requests()
+        .await
+        .context("mock request capture unavailable")?;
+    let calls: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path().ends_with("/responses"))
+        .collect();
+    assert_eq!(calls.len(), 2);
+    let body = calls[1].body_json::<Value>()?;
+    assert_eq!(body["input"].to_string().matches("manual only").count(), 1);
+    assert!(!body["input"].to_string().contains("replacement"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn cold_thread_resume_dispatches_a_persisted_queued_submission() -> Result<()> {
     let responses = vec![
         create_final_assistant_message_sse_response("materialized thread")?,
@@ -767,6 +947,7 @@ async fn interrupt_preserves_queue_and_queue_start_can_resume_a_non_head_item() 
             params: ThreadQueueStartParams {
                 thread_id: thread_id.clone(),
                 queued_submission_id: Some(second.id),
+                turn: None,
             },
         })
         .await?;
@@ -1125,6 +1306,7 @@ async fn list_queue(app: &mut TestAppServer, thread_id: &str) -> Result<ThreadQu
             return Ok(ThreadQueueListResponse {
                 data,
                 next_cursor: None,
+                manual_start: page.manual_start,
             });
         }
     }

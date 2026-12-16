@@ -946,6 +946,14 @@ impl CodexThread {
         request: WithTurnExtensionData<TurnInputRequest<ResolvedUserInput>>,
         mode: TurnInputMode,
     ) -> CodexResult<TurnInputSubmission> {
+        // A parent-bound review gets only its explicit initial user input.
+        // Queues, automatic continuations and steering share this gate.
+        if self.session_isolation() == SessionIsolation::Explicit {
+            self.claim_isolated_turn(
+                matches!(mode, TurnInputMode::StartOrSteer)
+                    && matches!(&request.request.input, TurnInput::UserInput { content, .. } if !content.is_empty()),
+            )?;
+        }
         if !matches!(mode, TurnInputMode::Steer { .. }) {
             self.ensure_execution_capacity_for_turn_start(
                 self.session.services.agent_control.as_ref(),

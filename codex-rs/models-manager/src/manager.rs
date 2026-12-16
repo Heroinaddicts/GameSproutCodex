@@ -1377,7 +1377,7 @@ fn construct_model_info(
     config: &ModelsManagerConfig,
 ) -> CatalogModel {
     let mut resolved = remote.unwrap_or_else(|| CatalogModel {
-        model: model_info::model_info_from_slug(model).into(),
+        model: model_info::configured_fallback(model, config).into(),
         origin: ModelOrigin::Synthetic,
     });
     let mut metadata = Arc::unwrap_or_clone(resolved.model);

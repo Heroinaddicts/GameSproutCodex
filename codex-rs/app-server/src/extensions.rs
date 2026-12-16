@@ -33,6 +33,10 @@ use crate::thread_state::ThreadStateManager;
 
 mod audio_transcripts;
 
+pub(crate) fn manual_queue_start() -> bool {
+    std::env::var_os("GAMESPROUT_CODEX_QUEUE_MODE").is_some_and(|value| value == "manual")
+}
+
 pub(crate) struct ThreadExtensionDependencies {
     pub(crate) thread_state_manager: ThreadStateManager,
     pub(crate) sample_responses: Arc<crate::thread_sample::SampleResponseRegistry>,
@@ -87,7 +91,10 @@ pub(crate) fn thread_extensions(
     if let Some(admission) = turn_start_admission {
         builder.turn_start_admission(admission);
     }
-    if let Some(queue_service) = queue_service {
+    // A host-managed queue has no idle/resume contributor or external watcher.
+    if let Some(queue_service) = queue_service
+        && !manual_queue_start()
+    {
         codex_queue_extension::install(&mut builder, queue_service);
     }
     codex_history_notes_extension::install(&mut builder, auth_manager.clone());

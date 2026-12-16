@@ -11,6 +11,52 @@ use serde::Serialize;
 pub struct ThreadMemoryReadParams {
     /// The thread must already be started or resumed.
     pub thread_id: String,
+    /// Host-authorized, request-scoped evidence only. Never fall back to global memory.
+    #[ts(optional = nullable)]
+    pub partition: Option<ThreadMemoryPartition>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct ThreadMemoryPartition {
+    pub turn_id: String,
+    pub project: String,
+    pub provider: String,
+    pub model: String,
+    pub scope: String,
+}
+
+/// A witnessed change to one optional control of a read-only tool. No text,
+/// file paths, arguments, tool grants or model requests are accepted here.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct ThreadMemoryObservation {
+    pub tool: String,
+    pub pattern: String,
+    pub fingerprint: String,
+    pub proof: String,
+    pub verified_at: i64,
+    /// [kind, field index, old value, new value]. Absence revokes the rule.
+    #[ts(optional = nullable)]
+    pub recipe: Option<[u16; 4]>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct ThreadMemoryObserveParams {
+    pub thread_id: String,
+    pub partition: ThreadMemoryPartition,
+    pub observation: ThreadMemoryObservation,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadMemoryObserveResponse {
+    pub outcome: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

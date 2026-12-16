@@ -1575,7 +1575,13 @@ impl MessageProcessor {
                 .map(|response| Some(response.into())),
             ClientRequest::ThreadQueueStart { params, .. } => self
                 .thread_queue_processor
-                .start(&request_id, params)
+                .start_with_settings(
+                    &request_id,
+                    params,
+                    &self.turn_processor,
+                    app_server_client_name.clone(),
+                    client_version.clone(),
+                )
                 .await
                 .map(|response| Some(response.into())),
             ClientRequest::ThreadMetadataUpdate { params, .. } => {
@@ -1639,6 +1645,9 @@ impl MessageProcessor {
             }
             ClientRequest::ThreadMemoryRead { params, .. } => {
                 self.thread_processor.thread_memory_read(params).await
+            }
+            ClientRequest::ThreadMemoryObserve { params, .. } => {
+                self.thread_processor.thread_memory_observe(params).await
             }
             ClientRequest::MemoryReset { .. } => self.thread_processor.memory_reset().await,
             ClientRequest::RolloutCompress { .. } => self.thread_processor.rollout_compress(),

@@ -1,6 +1,7 @@
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::openai_models::ConfigShellToolType;
+use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelMessages;
 use codex_protocol::openai_models::ModelVisibility;
@@ -96,10 +97,21 @@ fn is_h1_heading(line: &str) -> bool {
     rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t')
 }
 
+/// A synthetic descriptor has no provider-advertised ceiling. Use the
+/// configured capacity before applying the normal context and compaction
+/// policy. Explicit and discovered catalog entries never take this path.
+pub(crate) fn configured_fallback(slug: &str, config: &ModelsManagerConfig) -> ModelInfo {
+    let mut model = model_info_from_slug(slug);
+    if let Some(window) = config.model_context_window.filter(|value| *value > 0) {
+        model.max_context_window = Some(window);
+        model.input_modalities = vec![InputModality::Text];
+    }
+    model
+}
+
 /// Build a minimal fallback model descriptor for missing/unknown slugs.
 pub fn model_info_from_slug(slug: &str) -> ModelInfo {
-    warn!("Unknown model {slug} is used. This will use fallback model metadata.");
-    ModelInfo {
+    let mut model = ModelInfo {
         slug: slug.to_string(),
         display_name: slug.to_string(),
         description: None,
@@ -155,7 +167,21 @@ pub fn model_info_from_slug(slug: &str) -> ModelInfo {
         code_mode_all_tools_schema: None,
         compress_skill_paths: None,
         pathless_host_skills: None,
-    }
+    };
+    let (display_name, window) = match slug {
+        "qwen3.8-flash-next" => ("Qwen3.8 Flash Next", 131_072),
+        "qwen3.8-flash-next-basalt" => ("Qwen3.8 Flash Next Basalt", 262_144),
+        _ => {
+            warn!("Unknown model {slug} is used. This will use fallback model metadata.");
+            return model;
+        }
+    };
+    model.display_name = display_name.to_owned();
+    model.visibility = ModelVisibility::List;
+    model.input_modalities = vec![InputModality::Text];
+    model.context_window = Some(window);
+    model.max_context_window = Some(window);
+    model
 }
 
 fn local_model_messages() -> ModelMessages {

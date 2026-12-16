@@ -786,6 +786,12 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadMemoryReadResponse,
     },
+    #[experimental("thread/memory/observe")]
+    ThreadMemoryObserve => "thread/memory/observe" {
+        params: v2::ThreadMemoryObserveParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadMemoryObserveResponse,
+    },
     #[experimental("memory/status")]
     MemoryStatus => "memory/status" {
         params: v2::MemoryStatusParams,

@@ -161,6 +161,7 @@ async fn interrupt_reply_waits_for_the_requested_turn(
         let params = ThreadQueueStartParams {
             thread_id: turn.thread_id,
             queued_submission_id: None,
+            turn: None,
         };
         queue
             .start(&request_id(1), params)

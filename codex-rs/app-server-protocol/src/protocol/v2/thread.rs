@@ -16,6 +16,7 @@ use super::Turn;
 use super::TurnEnvironmentParams;
 use super::TurnError;
 use super::TurnItemsView;
+use super::TurnStartParams;
 use super::TurnStatus;
 use super::UserInput;
 use super::shared::v2_enum_from_core;
@@ -57,6 +58,15 @@ pub enum ThreadStartSource {
 
 // === Threads, Turns, and Items ===
 // Thread APIs
+/// Lifetime of a one-turn isolated child. Does not convey history or permissions.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct IsolatedParent {
+    pub thread_id: String,
+    pub turn_id: String,
+}
+
 #[derive(
     Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS, ExperimentalApi,
 )]
@@ -162,6 +172,11 @@ pub struct ThreadStartParams {
     #[experimental("thread/start.isolatedDynamicTools")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub isolated_dynamic_tools: bool,
+    /// Bind a fresh isolated child to an active turn on this connection.
+    #[experimental("thread/start.isolatedParent")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub isolated_parent: Option<IsolatedParent>,
     #[experimental("thread/start.dynamicTools")]
     #[serde(
         default,
@@ -1073,6 +1088,8 @@ pub struct ThreadQueueListParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueListResponse {
     pub data: Vec<QueuedSubmission>,
+    /// The server requires explicit admission and never drains this queue on idle.
+    pub manual_start: bool,
     /// Opaque cursor for the next page, or `null` when no submissions remain.
     pub next_cursor: Option<String>,
 }
@@ -1131,6 +1148,28 @@ pub struct ThreadQueueStartParams {
     pub thread_id: String,
     #[ts(optional = nullable)]
     pub queued_submission_id: Option<String>,
+    /// Required in manual mode. The stored message supplies the text. This
+    /// carries the client's message ID, selected skills and current turn policy.
+    #[ts(optional = nullable)]
+    #[schemars(default, schema_with = "queued_turn_schema")]
+    pub turn: Option<TurnStartParams>,
+}
+
+// TurnStartParams is also exported as a top-level request. Keep the nested
+// shape inline so the combined protocol schema has only one named definition.
+#[cfg(test)]
+fn queued_turn_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    schemars::schema::SchemaObject {
+        subschemas: Some(Box::new(schemars::schema::SubschemaValidation {
+            any_of: Some(vec![
+                TurnStartParams::json_schema(generator),
+                <()>::json_schema(generator),
+            ]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+    .into()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

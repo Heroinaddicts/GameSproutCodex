@@ -8,6 +8,25 @@ mod tools;
 
 pub use extension::install;
 
+/// Read a complete summary from the caller's authorized local partition.
+/// In particular this does not enable the model-facing tools or start extraction.
+pub async fn read_partition_summary(root: &std::path::Path) -> std::io::Result<String> {
+    use backend::MemoriesBackend;
+    let result = local::LocalMemoriesBackend::from_memory_root(root)
+        .read(backend::ReadMemoryRequest {
+            path: "memory_summary.md".to_string(),
+            line_offset: 1,
+            max_lines: None,
+            max_tokens: 65_536,
+        })
+        .await
+        .map_err(|_| std::io::Error::other("memory partition unavailable"))?;
+    if result.truncated {
+        return Err(std::io::Error::other("incomplete memory partition"));
+    }
+    Ok(result.content)
+}
+
 pub(crate) const DEFAULT_LIST_MAX_RESULTS: usize = 2_000;
 pub(crate) const MAX_LIST_RESULTS: usize = 2_000;
 pub(crate) const DEFAULT_SEARCH_MAX_RESULTS: usize = 200;

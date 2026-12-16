@@ -131,6 +131,7 @@ use codex_thread_store::ThreadStoreResumePreparation;
 use codex_thread_store::UpdateThreadMetadataParams;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_git_discovery::GitRootDiscovery;
+use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
@@ -606,6 +607,37 @@ struct PreparedChildOrigin {
     attachment_source: Option<ThreadId>,
 }
 
+// Installed only after checking the live parent task. A source label alone
+// cannot opt a fork, a resumed session or a regular agent into this path.
+struct IsolatedChild {
+    parent: ThreadId,
+    ended: futures::future::Shared<BoxFuture<'static, ()>>,
+    claimed: AtomicBool,
+}
+
+impl CodexThread {
+    /// The listener waits on this signal alongside the existing native events.
+    pub fn isolated_parent_done(&self) -> Option<futures::future::Shared<BoxFuture<'static, ()>>> {
+        self.thread_extension_data()
+            .get::<IsolatedChild>()
+            .map(|child| child.ended.clone())
+    }
+
+    /// Only an isolated child bound to a parent consumes a one-turn grant.
+    pub(crate) fn claim_isolated_turn(&self, explicit_input: bool) -> CodexResult<()> {
+        if let Some(child) = self.thread_extension_data().get::<IsolatedChild>()
+            && (!explicit_input
+                || child.ended.clone().now_or_never().is_some()
+                || child.claimed.swap(true, Ordering::AcqRel))
+        {
+            return Err(CodexErr::InvalidRequest(
+                "isolated child turn is no longer available".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct ThreadSpawnRequest {
     child_service_tier: Option<ChildServiceTier>,
     ready_notification: ThreadReadyNotification,
@@ -646,7 +678,10 @@ impl ThreadSpawnRequest {
         if explicit {
             if !matches!(options.environments.as_deref(), Some([]))
                 || options.inherited_environments.is_some()
-                || self.parent_thread_id.is_some()
+                || self.parent_thread_id.is_some_and(|id| {
+                    init.get::<IsolatedChild>()
+                        .is_none_or(|child| child.parent != id)
+                })
                 || self.forked_from_thread_id.is_some()
                 // A fork truncated to zero items can have New history and no source ID.
                 || self.inherited_instructions.is_some()
@@ -1667,6 +1702,74 @@ impl ThreadManager {
             options, /*forked_from_thread_id*/ None, /*startup*/ None,
         ))
         .await
+    }
+
+    /// Start a host-admitted child in the parent's native tree, with no inherited
+    /// history, environment, instructions or automatic inference.
+    pub async fn start_isolated_child(
+        &self,
+        parent_thread_id: ThreadId,
+        parent_turn: &str,
+        mut options: StartThreadOptions,
+    ) -> CodexResult<NewThread> {
+        let parent = self.get_thread(parent_thread_id).await?;
+        let init = &mut options.thread_extension_init;
+        if parent.session_source().is_non_root_agent()
+            || parent.session_isolation() != SessionIsolation::Inherit
+            || options.internal_parent.is_some()
+            || options.session_source.is_some()
+            || init.get::<SessionIsolation>().as_deref() != Some(&SessionIsolation::Explicit)
+            || !init
+                .get::<ToolPolicy>()
+                .is_some_and(|policy| policy.dynamic_tools_only)
+        {
+            return Err(CodexErr::InvalidRequest(
+                "invalid isolated child policy".into(),
+            ));
+        }
+        let (done, cancelled) = {
+            let active = parent.session.active_turn.lock().await;
+            let task = active
+                .as_ref()
+                .and_then(|turn| turn.task.as_ref())
+                .filter(|task| {
+                    task.turn_context.sub_id == parent_turn && !task.cancellation_token.is_cancelled()
+                })
+                .ok_or_else(|| CodexErr::InvalidRequest("parent turn is not active".into()))?;
+            // Register under the turn lock. A later turn cannot satisfy this wait.
+            (
+                Arc::clone(&task.done).notified_owned(),
+                task.cancellation_token.clone(),
+            )
+        };
+        let ended = async move {
+            tokio::select! {
+                () = done => (),
+                () = cancelled.cancelled() => (),
+            }
+        }
+        .boxed()
+        .shared();
+        init.insert(IsolatedChild {
+            parent: parent_thread_id,
+            ended,
+            claimed: AtomicBool::new(false),
+        });
+        options.session_source = Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id,
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: None,
+        }));
+        options.thread_source = Some(ThreadSource::Subagent);
+        let runtime = &parent.session.services.local_agent_runtime;
+        let request = ThreadSpawnRequest::new(
+            options,
+            Arc::clone(&parent.session.services.auth_manager),
+            runtime.control(parent.session.session_id()),
+        );
+        self.state.spawn_thread(request).await
     }
 
     /// Starts a fresh internal session associated with an existing parent thread.

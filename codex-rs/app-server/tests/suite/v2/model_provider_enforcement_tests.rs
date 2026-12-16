@@ -226,6 +226,7 @@ base_url = "{}/v1"
         ThreadQueueListResponse {
             data: vec![queued.queued_submission.clone()],
             next_cursor: None,
+            manual_start: false,
         }
     );
     let id = server

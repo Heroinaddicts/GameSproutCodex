@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
+use crate::extensions::manual_queue_start;
 use crate::outgoing_message::ConnectionRequestId;
 use crate::outgoing_message::OutgoingMessageSender;
 use codex_app_server_protocol::JSONRPCErrorError;
@@ -37,6 +38,7 @@ use codex_queue_extension::EnqueueRequest;
 use codex_queue_extension::QueueServiceError;
 use codex_queue_extension::QueuedItem;
 use codex_queue_extension::QueuedItemService;
+use codex_thread_store::PersistContext;
 use codex_thread_store::ReadThreadParams;
 use codex_thread_store::ThreadStore;
 use codex_thread_store::ThreadStoreError;
@@ -85,21 +87,33 @@ impl ThreadQueueRequestProcessor {
         let (thread_id, loaded_thread, source, cwd) =
             self.require_thread(&params.thread_id).await?;
         ensure_direct_input_allowed(loaded_thread.as_deref(), &source)?;
-        let queued_item = self
-            .service()?
-            .enqueue_item(
-                EnqueueRequest::new(
-                    thread_id,
-                    submission_into_turn_input(
-                        params.input,
-                        Some(params.client_user_message_id),
-                        &cwd,
-                    )?,
-                )
-                .with_responses_metadata(params.responsesapi_client_metadata),
-            )
-            .await
-            .map_err(queue_error)?;
+        let manual = manual_queue_start();
+        if manual && params.client_user_message_id.trim().is_empty() {
+            return Err(invalid_request("manual admission needs a client message ID"));
+        }
+        let mut request = EnqueueRequest::new(
+            thread_id,
+            submission_into_turn_input(params.input, Some(params.client_user_message_id), &cwd)?,
+        )
+        .with_responses_metadata(params.responsesapi_client_metadata);
+        let service = self.service()?;
+        if manual {
+            // A newly loaded thread may have no durable header until its first
+            // turn. Cold list/delete both need that header. Commit it before
+            // storing any queued input, without creating a turn or waking Core.
+            if loaded_thread.is_some() {
+                self.thread_store
+                    .persist_thread(thread_id, PersistContext::Standard)
+                    .await
+                    .map_err(|err| internal_error(format!("failed to persist queue thread: {err}")))?;
+                self.thread_store
+                    .flush_thread(thread_id)
+                    .await
+                    .map_err(|err| internal_error(format!("failed to flush queue thread: {err}")))?;
+            }
+            request = request.manual_start();
+        }
+        let queued_item = service.enqueue_item(request).await.map_err(queue_error)?;
         Ok(ThreadQueueAddResponse {
             queued_submission: api_queued_submission(queued_item)?,
         })
@@ -134,6 +148,7 @@ impl ThreadQueueRequestProcessor {
             None
         };
         Ok(ThreadQueueListResponse {
+            manual_start: manual_queue_start(),
             data: items
                 .into_iter()
                 .map(api_queued_submission)
@@ -200,11 +215,74 @@ impl ThreadQueueRequestProcessor {
         Ok(ThreadQueueReorderResponse {})
     }
 
+    pub(crate) async fn start_with_settings(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: ThreadQueueStartParams,
+        processor: &TurnRequestProcessor,
+        client_name: Option<String>,
+        client_version: Option<String>,
+    ) -> Result<ThreadQueueStartResponse, JSONRPCErrorError> {
+        if !manual_queue_start() {
+            if params.turn.is_some() {
+                return Err(invalid_request("manual queue admission is unavailable"));
+            }
+            return self.start(request_id, params).await;
+        }
+        let mut turn = params
+            .turn
+            .ok_or_else(|| invalid_request("explicit turn settings required"))?;
+        let Some(id) = params.queued_submission_id.filter(|id| !id.is_empty()) else {
+            return Err(invalid_request("queued submission ID required"));
+        };
+        let Some(client_id) = turn
+            .client_user_message_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        else {
+            return Err(invalid_request("queued client message ID required"));
+        };
+        if turn.thread_id != params.thread_id
+            || turn.tool_output.is_some()
+            || turn.input.iter().any(|item| !matches!(item, UserInput::Skill { .. }))
+        {
+            return Err(invalid_request(
+                "only selected skills may accompany a queued message",
+            ));
+        }
+        let (thread_id, loaded_thread, source, _) = self.require_thread(&params.thread_id).await?;
+        ensure_direct_input_allowed(loaded_thread.as_deref(), &source)?;
+        if loaded_thread.is_none() {
+            return Err(invalid_request("resume the thread before starting a queued message"));
+        }
+        let item = self
+            .service()?
+            .claim_manual(thread_id, &id, client_id)
+            .await
+            .map_err(queue_error)?;
+        let mut queued = api_queued_submission(item)?;
+        queued.input.append(&mut turn.input);
+        turn.input = queued.input;
+        if turn.responsesapi_client_metadata.is_none() {
+            turn.responsesapi_client_metadata = queued.responsesapi_client_metadata;
+        }
+        validate_user_input_image_urls(&turn.input)?;
+        let response = processor
+            .submit_turn(request_id.clone(), turn, client_name, client_version, Some(id))
+            .await?;
+        Ok(ThreadQueueStartResponse {
+            turn: response.turn,
+        })
+    }
+
     pub(crate) async fn start(
         &self,
         request_id: &ConnectionRequestId,
         params: ThreadQueueStartParams,
     ) -> Result<ThreadQueueStartResponse, JSONRPCErrorError> {
+        if manual_queue_start() {
+            return Err(invalid_request("manual queue admission requires explicit settings"));
+        }
         let (_, loaded_thread, source, _) = self.require_thread(&params.thread_id).await?;
         ensure_direct_input_allowed(loaded_thread.as_deref(), &source)?;
         let thread = loaded_thread

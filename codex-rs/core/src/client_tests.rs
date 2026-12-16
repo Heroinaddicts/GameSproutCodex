@@ -612,6 +612,47 @@ fn test_responses_metadata_for_client(
     )
 }
 
+#[test]
+fn only_managed_relay_routes_can_request_correction() {
+    let nonce = "a".repeat(48);
+    let trusted = format!("http://127.0.0.1:51000/{nonce}/v1");
+    assert!(super::managed_correction_route("AgentApp", &trusted));
+    assert!(!super::managed_correction_route("other", &trusted));
+    for other in [
+        trusted.replace("127.0.0.1", "example.com"),
+        trusted.replace("127.0.0.1", "name@127.0.0.1"),
+        trusted.replace(&nonce, "shared"),
+        format!("{trusted}?other"),
+    ] {
+        assert!(!super::managed_correction_route("AgentApp", &other));
+    }
+}
+
+#[test]
+fn correction_requires_one_exact_header_and_no_error_text() {
+    let token = "a".repeat(64);
+    let receipt = |status, values: &[&str]| {
+        let mut headers = http::HeaderMap::new();
+        for value in values {
+            headers.append(super::CORRECTION_HEADER, value.parse().unwrap());
+        }
+        super::correction_receipt(&super::ApiError::Transport(super::TransportError::Http {
+            status,
+            url: None,
+            headers: Some(headers),
+            body: Some(token.clone()),
+            retry_after: None,
+        }))
+    };
+    let rejected = http::StatusCode::UNPROCESSABLE_ENTITY;
+    assert!(receipt(rejected, &[&token]).unwrap().is_sensitive());
+    assert!(receipt(http::StatusCode::BAD_REQUEST, &[&token]).is_none());
+    assert!(receipt(rejected, &[]).is_none());
+    assert!(receipt(rejected, &[&token, &token]).is_none());
+    assert!(receipt(rejected, &[&token[..63]]).is_none());
+    assert!(receipt(rejected, &[&"A".repeat(64)]).is_none());
+}
+
 fn test_model_info() -> ModelInfo {
     serde_json::from_value(json!({
         "slug": "gpt-test",

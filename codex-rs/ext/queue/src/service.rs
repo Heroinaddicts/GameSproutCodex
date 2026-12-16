@@ -44,6 +44,7 @@ pub struct EnqueueRequest {
     input: TurnInput,
     responsesapi_client_metadata: Option<HashMap<String, String>>,
     client_turn_id: Option<String>,
+    manual_start: bool,
 }
 
 impl EnqueueRequest {
@@ -53,6 +54,7 @@ impl EnqueueRequest {
             input,
             responsesapi_client_metadata: None,
             client_turn_id: None,
+            manual_start: false,
         }
     }
 
@@ -70,6 +72,12 @@ impl EnqueueRequest {
         self.client_turn_id = Some(client_turn_id.into());
         self
     }
+
+    /// Require an explicit admission for this message, including after restart.
+    pub fn manual_start(mut self) -> Self {
+        self.manual_start = true;
+        self
+    }
 }
 
 /// One user message waiting to start on its thread.
@@ -80,6 +88,7 @@ pub struct QueuedItem {
     pub responsesapi_client_metadata: Option<HashMap<String, String>>,
     /// Opaque client ID for the turn this item starts.
     pub client_turn_id: Option<String>,
+    manual_start: bool,
 }
 
 #[derive(Debug, Error)]
@@ -309,20 +318,30 @@ impl QueuedItemService {
             input,
             responsesapi_client_metadata,
             client_turn_id,
+            manual_start,
         } = request;
         let input = prepare_queued_user_input(input).await?;
         let payload = queued_input_payload(
             &input,
             responsesapi_client_metadata.as_ref(),
             client_turn_id.as_deref(),
+            manual_start,
         )?;
         let item = {
             let _dispatch_guard = self.dispatch_guard(thread_id).await;
+            if manual_start && !self.queue.list_page(thread_id, 0, 1).await?.is_empty() {
+                return Err(ThreadStoreError::InvalidRequest {
+                    message: "the previous pending message must be reconciled first".into(),
+                }
+                .into());
+            }
             let item = QueuedItem::try_from(self.queue.enqueue(thread_id, payload).await?)?;
             self.emit_changed(thread_id);
             item
         };
-        self.wake_if_loaded(thread_id).await;
+        if !manual_start {
+            self.wake_if_loaded(thread_id).await;
+        }
         Ok(item)
     }
 
@@ -398,6 +417,12 @@ impl QueuedItemService {
             .await?
             .into_iter()
             .find(|item| item.id == queued_item_id);
+        if previous.as_ref().is_some_and(|item| item.manual_start) {
+            return Err(ThreadStoreError::InvalidRequest {
+                message: "a pending admission cannot be edited".into(),
+            }
+            .into());
+        }
         let (previous_client_id, previous_metadata, client_turn_id) = previous
             .map(|item| {
                 let client_id = if let TurnInput::UserInput { client_id, .. } = item.input {
@@ -419,7 +444,7 @@ impl QueuedItemService {
             .filter(|metadata| !metadata.is_empty())
             .or(previous_metadata);
         let input = prepare_queued_user_input(input).await?;
-        let payload = queued_input_payload(&input, metadata.as_ref(), client_turn_id.as_deref())?;
+        let payload = queued_input_payload(&input, metadata.as_ref(), client_turn_id.as_deref(), false)?;
         let item = self
             .queue
             .update(thread_id, queued_item_id, payload)
@@ -464,6 +489,31 @@ impl QueuedItemService {
         Ok(())
     }
 
+    /// Consume the durable admission before calling Core. Exactly one delete
+    /// can win, even across processes. A lost response can never replay this ID.
+    pub async fn claim_manual(
+        &self,
+        thread_id: ThreadId,
+        id: &str,
+        client_id: &str,
+    ) -> Result<QueuedItem, QueueServiceError> {
+        let _guard = self.dispatch_guard(thread_id).await;
+        let mut items = self.list_page(thread_id, 0, 2).await?;
+        if items.len() == 1
+            && let Some(item) = items.pop()
+            && item.manual_start
+            && item.id == id
+            && matches!(&item.input, TurnInput::UserInput { client_id: Some(value), .. } if value == client_id)
+            && self.delete_locked(thread_id, item.id.clone()).await?
+        {
+            return Ok(item);
+        }
+        Err(ThreadStoreError::InvalidRequest {
+            message: "the pending queue entry or its admission no longer matches".into(),
+        }
+        .into())
+    }
+
     /// Starts the selected queued message only when its thread is idle.
     pub async fn start(
         &self,
@@ -484,6 +534,12 @@ impl QueuedItemService {
                     |id| format!("queued submission not found: {id}"),
                 ),
             })?;
+        if item.manual_start {
+            return Err(ThreadStoreError::InvalidRequest {
+                message: "this message requires explicit turn settings".into(),
+            }
+            .into());
+        }
         let queued_item_id = item.id.clone();
         let input @ TurnInput::UserInput { .. } = item.input else {
             return Err(QueueServiceError::InvalidInput);
@@ -534,6 +590,9 @@ impl QueuedItemService {
                     continue;
                 }
             };
+            if item.manual_start {
+                return Ok(());
+            }
             if !matches!(item.input, TurnInput::UserInput { .. }) {
                 tracing::warn!(%queued_item_id, "discarding non-user queued input");
                 self.delete_locked(thread_id, queued_item_id).await?;
@@ -679,11 +738,15 @@ fn queued_input_payload(
     input: &TurnInput,
     metadata: Option<&HashMap<String, String>>,
     client_turn_id: Option<&str>,
+    manual_start: bool,
 ) -> Result<String, QueueServiceError> {
-    if metadata.is_none() && client_turn_id.is_none() {
+    if metadata.is_none() && client_turn_id.is_none() && !manual_start {
         return Ok(serde_json::to_string(input)?);
     }
     let mut payload = serde_json::to_value(input)?;
+    if manual_start {
+        payload["UserInput"]["manual_start"] = true.into();
+    }
     // Keep TurnInput's wire shape so older readers can still execute the input.
     if let Some(metadata) = metadata {
         payload["UserInput"]["responsesapi_client_metadata"] = serde_json::to_value(metadata)?;
@@ -699,22 +762,24 @@ impl TryFrom<QueuedUserSubmissionRecord> for QueuedItem {
 
     fn try_from(record: QueuedUserSubmissionRecord) -> Result<Self, Self::Error> {
         let mut payload: serde_json::Value = serde_json::from_str(&record.payload)?;
-        let (metadata, client_turn_id) = if let Some(input) = payload
+        let (metadata, client_turn_id, manual_start) = if let Some(input) = payload
             .get_mut("UserInput")
             .and_then(serde_json::Value::as_object_mut)
         {
             (
                 input.remove("responsesapi_client_metadata"),
                 input.remove("client_turn_id"),
+                input.remove("manual_start"),
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
         Ok(QueuedItem {
             id: record.id,
             input: serde_json::from_value(payload)?,
             responsesapi_client_metadata: metadata.map(serde_json::from_value).transpose()?,
             client_turn_id: client_turn_id.map(serde_json::from_value).transpose()?,
+            manual_start: manual_start.map(serde_json::from_value).transpose()?.unwrap_or(false),
         })
     }
 }

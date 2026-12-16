@@ -2269,6 +2269,8 @@ impl ResponsesHttpExecutor<'_> {
             .map(AuthManager::unauthorized_recovery);
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
+        let mut correction: Option<(String, HeaderValue)> = None;
+        let mut attempted = false;
         loop {
             let client_setup = self
                 .client
@@ -2408,6 +2410,22 @@ impl ResponsesHttpExecutor<'_> {
                 }
                 request.input = input;
             }
+            // Only this pre-stream HTTP exchange may carry the one-use receipt.
+            // It must never enter prompt history, model metadata or a later turn.
+            let base = &client_setup.api_provider.base_url;
+            let managed = managed_correction_route(&client_setup.api_provider.name, base)
+                && matches!(responses_metadata.request_kind, Some(CodexResponsesRequestKind::Turn))
+                && responses_metadata.turn_id.as_ref().is_some_and(|id| !id.is_empty())
+                && !is_guardian_reviewer(&options.extra_headers);
+            options.extra_headers.remove(CORRECTION_HEADER);
+            if let Some((bound, receipt)) = &correction {
+                if !managed || bound != base {
+                    return Err(CodexErr::TurnAborted);
+                }
+                options.extra_headers.insert(CORRECTION_HEADER, receipt.clone());
+            }
+            let first_route = (managed && !attempted).then(|| base.clone());
+            attempted = true;
             let client = ApiResponsesClient::new(
                 transport,
                 with_default_stream_exclusions(client_setup.api_provider),
@@ -2446,7 +2464,7 @@ impl ResponsesHttpExecutor<'_> {
                     });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
-                    if self
+                    if correction.is_none() && self
                         .client
                         .state
                         .provider
@@ -2476,12 +2494,19 @@ impl ResponsesHttpExecutor<'_> {
                 Err(err) => {
                     let response_debug_context =
                         extract_response_debug_context_from_api_error(&err);
+                    let retry = first_route.and_then(|route| {
+                        correction_receipt(&err).map(|receipt| (route, receipt))
+                    });
                     let err = self.client.state.provider.map_api_error(err);
                     inference_trace_attempt.record_failed(
                         &err,
                         response_debug_context.request_id.as_deref(),
                         /*output_items*/ &[],
                     );
+                    if retry.is_some() {
+                        correction = retry;
+                        continue;
+                    }
                     return Err(err);
                 }
             }
@@ -3180,6 +3205,45 @@ pub(crate) fn guardian_replay_tools<'a>(
     });
     let deferred = codex_tools::deferred_namespace(namespace);
     create_tools_raw_json_for_responses_api(&[ToolSpec::Namespace(deferred)]).map(Into::into)
+}
+
+const CORRECTION_HEADER: &str = "x-gamesprout-correction";
+
+fn managed_correction_route(provider: &str, base: &str) -> bool {
+    let Ok(url) = url::Url::parse(base) else {
+        return false;
+    };
+    provider == "AgentApp"
+        && url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port().is_some_and(|port| port != 0)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.path().strip_prefix('/').and_then(|p| p.strip_suffix("/v1")).is_some_and(|route| {
+            route.len() == 48 && route.bytes().all(|ch| matches!(ch, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+fn correction_receipt(error: &ApiError) -> Option<HeaderValue> {
+    let ApiError::Transport(TransportError::Http {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        headers: Some(headers),
+        ..
+    }) = error else {
+        return None;
+    };
+    let mut values = headers.get_all(CORRECTION_HEADER).iter();
+    let mut value = values.next()?.clone();
+    if values.next().is_some()
+        || value.as_bytes().len() != 64
+        || !value.as_bytes().iter().all(|&ch| matches!(ch, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    value.set_sensitive(true);
+    Some(value)
 }
 
 fn is_guardian_reviewer(responses_headers: &ApiHeaderMap) -> bool {

@@ -14,6 +14,7 @@ use codex_app_server_protocol::DynamicToolFunctionSpec;
 use codex_app_server_protocol::DynamicToolNamespaceSpec;
 use codex_app_server_protocol::DynamicToolNamespaceTool;
 use codex_app_server_protocol::DynamicToolSpec;
+use codex_app_server_protocol::IsolatedParent;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::JSONRPCErrorError;
@@ -25,15 +26,19 @@ use codex_app_server_protocol::ReviewTarget;
 use codex_app_server_protocol::SandboxMode;
 use codex_app_server_protocol::SandboxPolicy;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ThreadClosedNotification;
 use codex_app_server_protocol::ThreadCompactStartParams;
 use codex_app_server_protocol::ThreadCompactStartResponse;
 use codex_app_server_protocol::ThreadItemPayload;
+use codex_app_server_protocol::ThreadLoadedListResponse;
 use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::TurnCompletedNotification;
+use codex_app_server_protocol::TurnInterruptParams;
+use codex_app_server_protocol::TurnInterruptResponse;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
@@ -885,23 +890,31 @@ struct PendingDynamicToolCall {
 }
 
 async fn start_function_dynamic_tool_call(call_id: &str) -> Result<PendingDynamicToolCall> {
+    start_pending_call(call_id, &TempDir::new()?, None).await
+}
+
+async fn start_pending_call(
+    call_id: &str,
+    codex_home: &TempDir,
+    child_response: Option<String>,
+) -> Result<PendingDynamicToolCall> {
     let tool_name = "demo_tool";
     let tool_args = json!({ "city": "Paris" });
     let tool_call_arguments = serde_json::to_string(&tool_args)?;
 
-    let response_sequence = vec![
+    let mut response_sequence = vec![
         responses::sse(vec![
             responses::ev_response_created("resp-1"),
             responses::ev_function_call(call_id, tool_name, &tool_call_arguments),
             responses::ev_completed("resp-1"),
         ]),
-        create_final_assistant_message_sse_response("Done")?,
     ];
+    response_sequence.extend(child_response);
+    response_sequence.push(create_final_assistant_message_sse_response("Done")?);
     let server = create_mock_responses_server_sequence_unchecked(response_sequence).await;
 
-    let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
-    let config = load_default_config_for_test(&codex_home).await;
+    let config = load_default_config_for_test(codex_home).await;
     let mut model_info =
         codex_core::test_support::construct_model_info_offline("mock-model", &config);
     model_info.input_modalities.push(InputModality::Audio);
@@ -994,6 +1007,160 @@ async fn start_function_dynamic_tool_call(call_id: &str) -> Result<PendingDynami
         request_id,
         params,
     })
+}
+
+fn isolated_child(parent: &str, turn: &str) -> ThreadStartParams {
+    ThreadStartParams {
+        ephemeral: Some(true),
+        isolated_dynamic_tools: true,
+        isolated_parent: Some(IsolatedParent {
+            thread_id: parent.to_string(),
+            turn_id: turn.to_string(),
+        }),
+        base_instructions: Some("Review only.".into()),
+        developer_instructions: Some("No changes.".into()),
+        environments: Some(Vec::new()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn isolated_child_is_bound_to_one_parent_turn_and_closes_without_follow_up() -> Result<()> {
+    let home = TempDir::new()?;
+    let reviewed = create_final_assistant_message_sse_response("Reviewed")?;
+    let PendingDynamicToolCall {
+        mut mcp,
+        server,
+        request_id,
+        params,
+    } = start_pending_call("delegate", &home, Some(reviewed)).await?;
+    let child = |turn: &str| isolated_child(&params.thread_id, turn);
+    let stale = mcp.send_thread_start_request(child("wrong-turn")).await?;
+    let rejected = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(stale)),
+    )
+    .await??;
+    assert_eq!(rejected.error.code, -32600);
+
+    let id = mcp.send_thread_start_request(child(&params.turn_id)).await?;
+    let started: ThreadStartResponse = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(id)).await??;
+    assert_eq!(started.thread.parent_thread_id, Some(params.thread_id.clone()));
+    assert!(started.isolated_dynamic_tools && started.thread.ephemeral);
+    assert!(started.thread.turns.is_empty());
+    assert_eq!(responses_bodies(&server).await?.len(), 1);
+    let completed = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: started.thread.id.clone(),
+            input: vec![V2UserInput::Text {
+                text: "Review in isolation".into(),
+                text_elements: vec![],
+            }],
+            ..Default::default()
+        }),
+    )
+    .await??;
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+    let closed: ThreadClosedNotification =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_notification("thread/closed")).await??;
+    assert_eq!(closed.thread_id, started.thread.id);
+    let bodies = responses_bodies(&server).await?;
+    assert_eq!(bodies.len(), 2);
+    assert!(!bodies[1]["input"].to_string().contains("Run the tool"));
+
+    // An admitted but idle child cannot survive the end of its parent turn.
+    let id = mcp.send_thread_start_request(child(&params.turn_id)).await?;
+    let idle: ThreadStartResponse = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(id)).await??;
+    mcp.send_response(
+        request_id,
+        json!({"success": true, "contentItems": [{"type": "inputText", "text": "Done"}]}),
+    )
+    .await?;
+    let closed: ThreadClosedNotification =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_notification("thread/closed")).await??;
+    assert_eq!(closed.thread_id, idle.thread.id);
+    assert_eq!(responses_bodies(&server).await?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn isolated_child_waiting_for_tool_is_aborted_on_parent_interrupt() -> Result<()> {
+    let home = TempDir::new()?;
+    let waiting = responses::sse(vec![
+        responses::ev_response_created("child"),
+        responses::ev_function_call("inspect-call", "inspect_source", "{}"),
+        responses::ev_completed("child"),
+    ]);
+    let PendingDynamicToolCall {
+        mut mcp,
+        server,
+        request_id: parent_request,
+        params: parent,
+    } = start_pending_call("delegate", &home, Some(waiting)).await?;
+    let mut child = isolated_child(&parent.thread_id, &parent.turn_id);
+    child.dynamic_tools = Some(vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
+        name: "inspect_source".into(),
+        description: "Read screened source.".into(),
+        input_schema: json!({"type": "object", "properties": {}}),
+        output_schema: None,
+        defer_loading: false,
+    })]);
+    let id = mcp.send_thread_start_request(child).await?;
+    let started: ThreadStartResponse = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(id)).await??;
+    let id = mcp
+        .send_turn_start_request(TurnStartParams {
+            thread_id: started.thread.id.clone(),
+            input: vec![V2UserInput::Text {
+                text: "Inspect the source.".into(),
+                text_elements: vec![],
+            }],
+            ..Default::default()
+        })
+        .await?;
+    let turn: TurnStartResponse = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(id)).await??;
+    let ServerRequest::DynamicToolCall { request_id, params } =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_stream_until_request_message()).await??
+    else {
+        anyhow::bail!("expected the child to be waiting for its tool");
+    };
+    assert_eq!(params.thread_id, started.thread.id);
+    assert_eq!(params.turn_id, turn.turn.id);
+    assert_eq!(params.call_id, "inspect-call");
+    assert_eq!(responses_bodies(&server).await?.len(), 2);
+
+    let id = mcp
+        .send_turn_interrupt_request(TurnInterruptParams {
+            thread_id: parent.thread_id.clone(),
+            turn_id: parent.turn_id.clone(),
+        })
+        .await?;
+    let _: TurnInterruptResponse = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(id)).await??;
+    let stopped: TurnCompletedNotification =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_notification("turn/completed")).await??;
+    assert_eq!(stopped.thread_id, parent.thread_id);
+    assert_eq!(stopped.turn.id, parent.turn_id);
+    assert_eq!(stopped.turn.status, TurnStatus::Interrupted);
+    let closed: ThreadClosedNotification =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_notification("thread/closed")).await??;
+    assert_eq!(closed.thread_id, started.thread.id);
+
+    // A subsequent RPC is a barrier after the late responses, without sleeps.
+    for late in [request_id, parent_request] {
+        mcp.send_response(
+            late,
+            json!({"success": true, "contentItems": [{"type": "inputText", "text": "late"}]}),
+        )
+        .await?;
+    }
+    let id = mcp
+        .send_thread_loaded_list_request(Default::default())
+        .await?;
+    let loaded: ThreadLoadedListResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(id)).await??;
+    assert!(!loaded.data.contains(&started.thread.id));
+    assert_eq!(responses_bodies(&server).await?.len(), 2);
+    Ok(())
 }
 
 #[test_case::test_case(false; "dedup_disabled")]

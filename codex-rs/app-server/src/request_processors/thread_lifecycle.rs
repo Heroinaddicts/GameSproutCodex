@@ -543,11 +543,21 @@ async fn start_listener(
         let mut replays = JoinSet::new();
         let mut mcp_turn_id = String::new();
         let mut mcp_result_ids = Vec::new();
+        let mut parent_done = conversation.isolated_parent_done();
+        let mut close_child = false;
         let shutdown_complete = loop {
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => {
                     // Listener was superseded or the thread is being torn down.
+                    break false;
+                }
+                () = async {
+                    if let Some(done) = &mut parent_done {
+                        done.await;
+                    }
+                }, if parent_done.is_some() => {
+                    close_child = true;
                     break false;
                 }
                 listener_command = listener_command_rx.recv() => {
@@ -630,6 +640,8 @@ async fn start_listener(
                         ).await;
                     }
                     let is_shutdown_complete = matches!(event.msg, EventMsg::ShutdownComplete);
+                    let child_finished = parent_done.is_some()
+                        && matches!(event.msg, EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_));
                     let batch = if verify_mcp_results
                         && let EventMsg::McpToolCallEnd(call) = &event.msg
                         && call.is_success() && !call.turn_id.is_empty()
@@ -661,6 +673,12 @@ async fn start_listener(
                     .await;
                     if is_shutdown_complete {
                         break true;
+                    }
+                    if child_finished {
+                        // Publish the existing terminal notification before retiring
+                        // this one-shot subscription and its outstanding tool calls.
+                        close_child = true;
+                        break false;
                     }
                     // Storage may hold only a preview. A failed lookup leaves the live results intact.
                     if let Some(batch) = batch
@@ -787,6 +805,24 @@ async fn start_listener(
         };
         // Dropping the set aborts replay workers before this listener retires.
         drop(replays);
+        if close_child {
+            let mut pending = pending_thread_unloads.lock().await;
+            if !pending.contains_key(&conversation_id) {
+                pending.insert(conversation_id, watch::channel(()).0);
+                drop(pending);
+                unload_thread_without_subscribers(
+                    thread_manager,
+                    outgoing_for_task,
+                    pending_thread_unloads,
+                    thread_state_manager,
+                    thread_watch_manager,
+                    conversation_id,
+                    conversation,
+                )
+                .await;
+            }
+            return;
+        }
         // The thread owns its event sender, so waiting for channel closure retains
         // the runtime. Keep only the notification relay after ShutdownComplete.
         drop(conversation);
@@ -926,12 +962,12 @@ pub(super) async fn unload_thread_without_subscribers(
     thread_id: ThreadId,
     thread: Arc<CodexThread>,
 ) {
-    info!("thread {thread_id} has no subscribers and is idle; shutting down");
+    info!("unloading thread {thread_id}");
 
-    // Any pending app-server -> client requests for this thread can no longer be
-    // answered; cancel their callbacks before shutdown/unload.
-    outgoing
-        .cancel_requests_for_thread(thread_id, /*error*/ None)
+    // Parent exit can retire a child while it awaits a tool. Dropping its
+    // callback would synthesize a tool failure and wake the turn before shutdown.
+    ThreadScopedOutgoingMessageSender::new(Arc::clone(&outgoing), Vec::new(), thread_id)
+        .abort_pending_server_requests()
         .await;
     thread_state_manager.remove_thread_state(thread_id).await;
 
