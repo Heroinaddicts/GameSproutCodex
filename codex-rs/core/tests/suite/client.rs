@@ -4078,7 +4078,7 @@ async fn usage_limit_error_emits_rate_limit_event() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn context_window_error_sets_total_tokens_to_model_window() -> anyhow::Result<()> {
+async fn context_window_error_marks_active_window_without_billing_rejected_input() -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
     let server = MockServer::start().await;
 
@@ -4100,7 +4100,7 @@ async fn context_window_error_sets_total_tokens_to_model_window() -> anyhow::Res
         body_string_contains("seed turn"),
         sse(vec![
             ev_response_created("resp_seed"),
-            ev_completed("resp_seed"),
+            ev_completed_with_tokens("resp_seed", /*total_tokens*/ 123),
         ]),
     )
     .await;
@@ -4134,8 +4134,8 @@ async fn context_window_error_sets_total_tokens_to_model_window() -> anyhow::Res
             event,
             EventMsg::TokenCount(payload)
                 if payload.info.as_ref().is_some_and(|info| {
-                    info.model_context_window == Some(info.total_token_usage.total_tokens)
-                        && info.total_token_usage.total_tokens > 0
+                    info.model_context_window == Some(info.last_token_usage.total_tokens)
+                        && info.last_token_usage.total_tokens > 0
                 })
         )
     })
@@ -4150,10 +4150,8 @@ async fn context_window_error_sets_total_tokens_to_model_window() -> anyhow::Res
         .expect("token usage info present when context window is exceeded");
 
     assert_eq!(info.model_context_window, Some(EFFECTIVE_CONTEXT_WINDOW));
-    assert_eq!(
-        info.total_token_usage.total_tokens,
-        EFFECTIVE_CONTEXT_WINDOW
-    );
+    assert_eq!(info.last_token_usage.total_tokens, EFFECTIVE_CONTEXT_WINDOW);
+    assert_eq!(info.total_token_usage.total_tokens, 123);
 
     let error_event = wait_for_event(&codex, |ev| matches!(ev, EventMsg::Error(_))).await;
     let expected_context_window_message = CodexErr::ContextWindowExceeded.to_string();

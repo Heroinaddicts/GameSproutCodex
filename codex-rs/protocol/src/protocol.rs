@@ -2725,17 +2725,12 @@ impl TokenUsageInfo {
     }
 
     pub fn fill_to_context_window(&mut self, context_window: i64) {
-        let previous_total = self.total_token_usage.total_tokens;
-        let delta = (context_window - previous_total).max(0);
-
+        // This is a context estimate, not a provider usage sample. The active
+        // window drives compaction, while cumulative usage spans many windows.
         self.model_context_window = Some(context_window);
-        self.total_token_usage = TokenUsage {
-            total_tokens: context_window,
-            ..TokenUsage::default()
-        };
-        self.last_usage_includes_reasoning = None;
+        self.last_usage_includes_reasoning = Some(true);
         self.last_token_usage = TokenUsage {
-            total_tokens: delta,
+            total_tokens: context_window,
             ..TokenUsage::default()
         };
     }
@@ -7028,6 +7023,27 @@ mod tests {
         assert_eq!(value["msg"]["failed"][0]["error"], "bad");
         assert_eq!(value["msg"]["cancelled"][0], "c");
         Ok(())
+    }
+
+    #[test]
+    fn exhausted_context_marks_only_the_active_window() {
+        let window = 100_000;
+        let mut info = TokenUsageInfo::full_context_window(window);
+        assert_eq!(info.total_token_usage, TokenUsage::default());
+        assert_eq!(info.last_token_usage.total_tokens, window);
+
+        let usage = TokenUsage {
+            input_tokens: 4 * window,
+            output_tokens: 90,
+            total_tokens: 4 * window + 90,
+            ..TokenUsage::default()
+        };
+        info = TokenUsageInfo::new_or_append(&Some(info), &usage, true, Some(window));
+        info.fill_to_context_window(window);
+        info.fill_to_context_window(window);
+        assert_eq!(info.total_token_usage, usage);
+        assert_eq!(info.last_token_usage.total_tokens, window);
+        assert_eq!(info.last_usage_includes_reasoning, Some(true));
     }
 
     #[test]
