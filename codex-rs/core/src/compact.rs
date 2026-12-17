@@ -409,20 +409,13 @@ async fn run_compact_task_inner_impl(
         }
     };
 
-    let history_snapshot = sess.clone_history().await;
-    let summary_suffix = if matches!(compaction_metadata.phase(), CompactionPhase::PostTurn) {
-        get_last_assistant_message_from_turn(compaction_response.output.iter())
-            .filter(|summary| !summary.trim().is_empty())
-            .ok_or_else(|| {
-                CodexErr::Stream(
-                    "Post-turn compaction completed without an assistant summary".to_string(),
-                )
-            })?
-    } else {
-        get_last_assistant_message_from_turn(history_snapshot.raw_items()).unwrap_or_default()
-    };
+    // A completed response without a summary is final, not a stream retry.
+    let summary_suffix = compaction_response.summary.ok_or_else(|| {
+        CodexErr::Stream("Compaction completed without an assistant summary".to_string())
+    })?;
     let summary_text = format!("{SUMMARY_PREFIX}\n{summary_suffix}");
 
+    let history_snapshot = sess.clone_history().await;
     let mut new_history = build_compacted_history(&history_snapshot, &summary_text);
     if let Some(summary_item) = new_history.last_mut() {
         // This replacement history skips `record_conversation_items`; only the appended summary
@@ -887,7 +880,7 @@ fn build_compacted_history_with_limit(
 
 struct CompactionResponse {
     response_id: String,
-    output: Vec<ResponseItem>,
+    summary: Option<String>,
 }
 
 async fn drain_to_completed(
@@ -953,8 +946,10 @@ async fn drain_to_completed(
                 usage_metadata,
                 ..
             }) => {
-                if !matches!(phase, CompactionPhase::PostTurn) {
-                    for item in std::mem::take(&mut output) {
+                // Only this attempt's visible, non-blank assistant output can be a summary.
+                let summary = get_last_assistant_message_from_turn(output.iter());
+                if !matches!(phase, CompactionPhase::PostTurn) && summary.is_some() {
+                    for item in output {
                         sess.record_annotated_conversation_items(
                             turn_context,
                             turn_context.model_info(),
@@ -977,18 +972,29 @@ async fn drain_to_completed(
                     usage_metadata.as_ref(),
                 )
                 .await;
-                sess.update_token_usage_info(
-                    turn_context,
-                    crate::client_common::SamplingUsage {
-                        provider: token_usage,
-                        charge: hook_output,
-                    },
-                    includes_reasoning,
-                )
-                .await?;
+                let usage = crate::client_common::SamplingUsage {
+                    provider: token_usage,
+                    charge: hook_output,
+                };
+                if summary.is_none() {
+                    // Charge this attempt without replacing the live history's window usage.
+                    let result = sess
+                        .record_token_usage_info(
+                            turn_context,
+                            &turn_context.initial_settings,
+                            usage,
+                            crate::session::TokenUsageContext::SpendingOnly,
+                        )
+                        .await;
+                    sess.send_token_count_event(turn_context).await;
+                    result?;
+                } else {
+                    sess.update_token_usage_info(turn_context, usage, includes_reasoning)
+                        .await?;
+                }
                 return Ok(CompactionResponse {
                     response_id,
-                    output,
+                    summary,
                 });
             }
             Ok(_) => continue,

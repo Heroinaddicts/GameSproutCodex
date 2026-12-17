@@ -1061,6 +1061,11 @@ impl ContextManager {
         self.sampling.last_sequence
     }
 
+    /// Instructions and the new input alone are not a conversation to summarize.
+    pub(crate) fn has_model_output(&self) -> bool {
+        self.last_model_output_item_count.is_some()
+    }
+
     pub(crate) fn checkpoint_sampling(&mut self, items: &mut [ResponseItemEnvelope]) {
         self.sampling.checkpoint(items);
     }

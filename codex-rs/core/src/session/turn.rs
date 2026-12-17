@@ -572,7 +572,7 @@ pub(crate) async fn run_turn(
     // 2. After auto-compact, unless the continuation was preempted or a steer is waiting.
 
     let mut next_step_context = Some(first_step_context);
-    let mut guardian_budget_compacted = false;
+    let mut overflow_compacted = false;
     let mut unfinished_plan_id = None;
     loop {
         // Note that pending_input would be something like a message the user
@@ -669,6 +669,7 @@ pub(crate) async fn run_turn(
             .retained_prompts
             .get()
             .is_some_and(|hold| *hold.subscribe().borrow());
+        let mut rejected_before_output = false;
         let sampling_request_result: CodexResult<_> = async {
             super::time_reminder::maybe_record_current_time_reminder(
                 sess.as_ref(),
@@ -708,6 +709,7 @@ pub(crate) async fn run_turn(
                 &mut client_session,
                 sampling_request_input,
                 &mut unfinished_plan_id,
+                &mut rejected_before_output,
                 cancellation_token.child_token(),
             )
             .await?
@@ -723,7 +725,7 @@ pub(crate) async fn run_turn(
         match sampling_request_result {
             Ok(None) => return Ok(None),
             Ok(Some((sampling_request_output, notify_messages, next))) => {
-                guardian_budget_compacted = false;
+                overflow_compacted = false;
 
                 let SamplingRequestResult {
                     needs_follow_up: model_needs_follow_up,
@@ -886,23 +888,9 @@ pub(crate) async fn run_turn(
                             {
                                 return Ok(None);
                             }
-                            // The sampling watcher stops before compaction. A later steer
-                            // can be queued without cancelling the step's token.
                             can_drain_pending_input = !model_needs_follow_up
                                 || mailbox_preempted
-                                || match &step_context.preempt {
-                                    Some(preempt) => {
-                                        preempt.is_cancelled()
-                                            || sess
-                                                .input_queue
-                                                .has_pending_user_input(
-                                                    &sess.active_turn,
-                                                    &turn_context.sub_id,
-                                                )
-                                                .await
-                                    }
-                                    None => false,
-                                };
+                                || steer_pending_after_compaction(&sess, &step_context).await;
                             continue;
                         }
                         Ok(_) => {}
@@ -1041,22 +1029,24 @@ pub(crate) async fn run_turn(
             Err(err)
                 if auto_summarization_enabled
                     && matches!(err.details(), CodexErrorDetails::ContextWindowExceeded)
-                    && !guardian_budget_compacted
-                    && sess
-                        .services
-                        .thread_extension_data
-                        .get::<crate::guardian::ExhaustedReviewBudget>()
-                        .is_some() =>
+                    && !overflow_compacted
+                    && !cancellation_token.is_cancelled()
+                    && (rejected_before_output
+                        || sess
+                            .services
+                            .thread_extension_data
+                            .get::<crate::guardian::ExhaustedReviewBudget>()
+                            .is_some()) =>
             {
-                // Tool continuations can also cross the complete-request limit.
-                // Only summarizing compaction preserves the action and evidence;
-                // token-budget resets must fail closed and retire the reviewer.
-                // Retry once per model step, so ineffective compaction cannot loop.
-                guardian_budget_compacted = true;
-                sess.services
-                    .thread_extension_data
-                    .insert(crate::guardian::ExhaustedReviewBudget::Compacting);
-                run_auto_compact(
+                // The complete request can exceed the window before the usage
+                // estimate does. Retry only this step, after a real checkpoint.
+                overflow_compacted = true;
+                if !rejected_before_output {
+                    sess.services
+                        .thread_extension_data
+                        .insert(crate::guardian::ExhaustedReviewBudget::Compacting);
+                }
+                let installed = run_auto_compact(
                     &sess,
                     Arc::clone(&step_context),
                     Arc::clone(&step_context),
@@ -1066,7 +1056,20 @@ pub(crate) async fn run_turn(
                     /*candidate*/ None,
                 )
                 .await?;
-                can_drain_pending_input = false;
+                if !installed {
+                    return Err(err);
+                }
+                if cancellation_token.is_cancelled() {
+                    return Err(CodexErr::TurnAborted);
+                }
+                if rejected_before_output
+                    && run_pending_session_start_hooks(&sess, &turn_context, &cancellation_token)
+                        .await
+                {
+                    return Ok(None);
+                }
+                can_drain_pending_input = rejected_before_output
+                    && steer_pending_after_compaction(&sess, &step_context).await;
                 continue;
             }
             Err(err) if crate::tasks::ends_turn_as_interrupted(&err) => {
@@ -1142,6 +1145,19 @@ pub(crate) async fn run_turn(
     }
 
     Ok(last_agent_message)
+}
+
+// The sampling watcher stops before compaction. A later steer can be queued
+// without cancelling the step's token.
+async fn steer_pending_after_compaction(sess: &Session, step_context: &StepContext) -> bool {
+    let Some(preempt) = &step_context.preempt else {
+        return false;
+    };
+    preempt.is_cancelled()
+        || sess
+            .input_queue
+            .has_pending_user_input(&sess.active_turn, &step_context.turn.sub_id)
+            .await
 }
 
 /// Keep the turn open after a text-only reply until the prompt resolves or new input arrives.
@@ -2266,6 +2282,7 @@ async fn run_sampling_request(
     client_session: &mut ModelClientSession,
     input: SamplingInput,
     unfinished_plan_id: &mut Option<String>,
+    rejected_before_output: &mut bool,
     cancellation_token: CancellationToken,
 ) -> CodexResult<Option<(SamplingRequestResult, Vec<String>)>> {
     let turn_context = Arc::clone(&step_context.turn);
@@ -2418,6 +2435,7 @@ async fn run_sampling_request(
             );
             (submitted, pending)
         };
+        let has_model_output = history.has_model_output();
         drop(history);
         let mut draining_for_mailbox = false;
         let tool_cancellation = cancellation_token.child_token();
@@ -2448,6 +2466,13 @@ async fn run_sampling_request(
             }
             Err(err) => match err.details() {
                 CodexErrorDetails::ContextWindowExceeded => {
+                    // The sampling observer covers text, reasoning and tool
+                    // output across all transport attempts, including SSE.
+                    *rejected_before_output = !guardian
+                        && has_model_output
+                        && !audio_recovery.output_started()
+                        && !preempt.is_cancelled()
+                        && !draining_for_mailbox;
                     sess.set_total_tokens_full(&turn_context).await;
                     return Err(err);
                 }

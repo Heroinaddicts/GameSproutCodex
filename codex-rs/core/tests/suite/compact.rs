@@ -43,6 +43,7 @@ use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::ItemStartedEvent;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadSettingsOverrides;
+use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
@@ -60,6 +61,8 @@ use core_test_support::responses::strip_response_item_ids_from_json;
 use core_test_support::skip_if_no_network;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
+use core_test_support::test_codex::TestCodex;
+use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
@@ -5172,6 +5175,172 @@ async fn auto_compact_persists_rollout_entries() {
     );
 }
 
+fn context_window_error() -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(/*s*/ 400).set_body_json(json!({
+        "error": {
+            "type": "invalid_request_error",
+            "code": "context_length_exceeded",
+            "message": CONTEXT_LIMIT_MESSAGE,
+            "param": "input",
+        }
+    }))
+}
+
+fn overflow_builder(server: &MockServer) -> TestCodexBuilder {
+    let provider = non_openai_model_provider(server);
+    test_codex().with_config(move |config| {
+        config.model_provider = provider;
+        set_test_compact_prompt(config);
+        config.model_context_window = Some(128_000);
+        config.model_auto_compact_token_limit = Some(100_000);
+        config.model_post_turn_compact_threshold_percent = 0;
+    })
+}
+
+async fn run_text_turn(test: &TestCodex, text: &str) -> Result<TurnCompleteEvent> {
+    test.start_text_turn(text).await?;
+    Ok(wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::TurnComplete(turn) => Some(turn.clone()),
+        _ => None,
+    })
+    .await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_mid_and_pre_turn_compactions_cannot_reuse_an_earlier_reply() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let log = mount_response_sequence(
+        &server,
+        vec![
+            sse_response(sse(vec![
+                ev_assistant_message("previous", FIRST_REPLY),
+                ev_completed("seed"),
+            ])),
+            sse_response(sse(vec![
+                ev_function_call(DUMMY_CALL_ID, DUMMY_FUNCTION_NAME, "{}"),
+                ev_completed_with_tokens("tool", /*total_tokens*/ 50),
+            ])),
+            context_window_error(),
+            sse_response(sse(vec![ev_completed_with_tokens(
+                "empty",
+                /*total_tokens*/ 40,
+            )])),
+            sse_response(sse(vec![
+                ev_assistant_message("blank", "  "),
+                ev_completed_with_tokens("blank-summary", /*total_tokens*/ 30),
+            ])),
+            sse_response(sse(vec![
+                ev_assistant_message("summary", SUMMARY_TEXT),
+                ev_completed("pre-turn"),
+            ])),
+            sse_response(sse(vec![
+                ev_assistant_message("answer", FINAL_REPLY),
+                ev_completed("final"),
+            ])),
+        ],
+    )
+    .await;
+    let test = overflow_builder(&server)
+        .build_with_auto_env(&server)
+        .await?;
+    let seed = run_text_turn(&test, FIRST_AUTO_MSG).await?;
+    assert_eq!(seed.last_agent_message.as_deref(), Some(FIRST_REPLY));
+    let failed = run_text_turn(&test, FUNCTION_CALL_LIMIT_MSG).await?;
+    assert!(failed.error.is_some());
+    assert_eq!(log.requests().len(), 4);
+
+    let failed = run_text_turn(&test, SECOND_AUTO_MSG).await?;
+    assert!(failed.error.is_some());
+    assert_eq!(log.requests().len(), 5);
+    let resumed = run_text_turn(&test, POST_AUTO_USER_MSG).await?;
+    assert!(resumed.error.is_none());
+    assert_eq!(resumed.last_agent_message.as_deref(), Some(FINAL_REPLY));
+    let requests = log.requests();
+    assert_eq!(requests.len(), 7);
+    let before_input = requests[5].body_json().to_string();
+    assert!(body_contains_text(&before_input, SUMMARIZATION_PROMPT));
+    assert!(body_contains_text(&before_input, FIRST_REPLY));
+    assert!(body_contains_text(&before_input, FUNCTION_CALL_LIMIT_MSG));
+    assert!(body_contains_text(&before_input, SECOND_AUTO_MSG));
+    assert!(!body_contains_text(&before_input, POST_AUTO_USER_MSG));
+    assert_eq!(
+        requests[5].function_call_output(DUMMY_CALL_ID),
+        requests[2].function_call_output(DUMMY_CALL_ID)
+    );
+    Ok(())
+}
+
+#[test_case::test_case(false, false; "recover the rejected tool continuation")]
+#[test_case::test_case(true, false; "second rejection forces pre-turn compaction")]
+#[test_case::test_case(true, true; "second rejection forces pre-turn compaction after restart")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_rejected_continuation_once(fail_again: bool, restart: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let reply = |id: &str, text: &str| {
+        sse_response(sse(vec![
+            ev_assistant_message(id, text),
+            ev_completed_with_tokens(id, /*total_tokens*/ 80),
+        ]))
+    };
+    let mut responses = vec![
+        sse_response(sse(vec![
+            ev_function_call(DUMMY_CALL_ID, DUMMY_FUNCTION_NAME, "{}"),
+            ev_completed_with_tokens("tool", /*total_tokens*/ 50),
+        ])),
+        context_window_error(),
+        reply("compact", FIRST_AUTO_SUMMARY),
+    ];
+    if fail_again {
+        responses.push(context_window_error());
+        responses.push(reply("pre-turn", SECOND_AUTO_SUMMARY));
+    }
+    responses.push(reply("final", FINAL_REPLY));
+    let log = mount_response_sequence(&server, responses).await;
+    let mut test = overflow_builder(&server)
+        .build_with_auto_env(&server)
+        .await?;
+    let first = run_text_turn(&test, FUNCTION_CALL_LIMIT_MSG).await?;
+    let requests = log.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[1].function_call_output(DUMMY_CALL_ID),
+        requests[2].function_call_output(DUMMY_CALL_ID)
+    );
+    assert!(body_contains_text(&requests[2].body_json().to_string(), SUMMARIZATION_PROMPT));
+    assert!(!requests[3].has_function_call(DUMMY_CALL_ID));
+    let users = requests[3].message_input_texts("user");
+    assert_eq!(users.iter().filter(|t| *t == FUNCTION_CALL_LIMIT_MSG).count(), 1);
+    assert!(users.iter().any(|text| text.contains(FIRST_AUTO_SUMMARY)));
+    if !fail_again {
+        assert!(first.error.is_none());
+        assert_eq!(first.last_agent_message.as_deref(), Some(FINAL_REPLY));
+        return Ok(());
+    }
+    assert_eq!(
+        first.error.and_then(|error| error.codex_error_info),
+        Some(CodexErrorInfo::ContextWindowExceeded)
+    );
+    if restart {
+        test = overflow_builder(&server)
+            .restart_with_auto_env(&server, &test)
+            .await?;
+    }
+    let resumed = run_text_turn(&test, POST_AUTO_USER_MSG).await?;
+    assert!(resumed.error.is_none());
+    assert_eq!(resumed.last_agent_message.as_deref(), Some(FINAL_REPLY));
+    let requests = log.requests();
+    assert_eq!(requests.len(), 6);
+    let before_input = requests[4].body_json().to_string();
+    assert!(body_contains_text(&before_input, SUMMARIZATION_PROMPT));
+    assert!(!body_contains_text(&before_input, POST_AUTO_USER_MSG));
+    let users = requests[5].message_input_texts("user");
+    assert!(users.iter().any(|text| text.contains(SECOND_AUTO_SUMMARY)));
+    assert_eq!(users.iter().filter(|t| *t == POST_AUTO_USER_MSG).count(), 1);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manual_compact_retries_after_context_window_error() {
     skip_if_no_network!();
@@ -5182,14 +5351,7 @@ async fn manual_compact_retries_after_context_window_error() {
         ev_assistant_message("m1", FIRST_REPLY),
         ev_completed("r1"),
     ]);
-    let compact_failed = wiremock::ResponseTemplate::new(/*s*/ 400).set_body_json(json!({
-        "error": {
-            "type": "invalid_request_error",
-            "code": "context_length_exceeded",
-            "message": CONTEXT_LIMIT_MESSAGE,
-            "param": "input",
-        }
-    }));
+    let compact_failed = context_window_error();
     let compact_succeeds = sse(vec![
         ev_assistant_message("m2", SUMMARY_TEXT),
         ev_completed("r2"),
