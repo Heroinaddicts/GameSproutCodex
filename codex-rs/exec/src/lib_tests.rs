@@ -103,6 +103,7 @@ fn exec_root_span_can_be_parented_from_trace_context() {
 #[test]
 fn builds_uncommitted_review_request() {
     let args = ReviewArgs {
+        new_conversation: Default::default(),
         uncommitted: true,
         base: None,
         commit: None,
@@ -122,6 +123,7 @@ fn builds_uncommitted_review_request() {
 #[test]
 fn builds_commit_review_request_with_title() {
     let args = ReviewArgs {
+        new_conversation: Default::default(),
         uncommitted: false,
         base: None,
         commit: Some("123456789".to_string()),
@@ -144,6 +146,7 @@ fn builds_commit_review_request_with_title() {
 #[test]
 fn builds_custom_review_request_trims_prompt() {
     let args = ReviewArgs {
+        new_conversation: Default::default(),
         uncommitted: false,
         base: None,
         commit: None,
@@ -439,6 +442,7 @@ fn turn_items_for_thread_returns_matching_turn_items() {
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![ThreadItem::untimed(
                     AppServerThreadItemPayload::AgentMessage {
+                        file_environment: None,
                         moderation: None,
                         id: "msg-1".to_string(),
                         text: "hello".to_string(),
@@ -476,6 +480,7 @@ fn turn_items_for_thread_returns_matching_turn_items() {
         turn_items_for_thread(&thread, "turn-1"),
         Some(vec![ThreadItem::untimed(
             AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "msg-1".to_string(),
                 text: "hello".to_string(),

@@ -72,6 +72,30 @@ resolved memory version, including thread-specific configuration overrides.
 It is `null` when memory use is disabled or the selected summary is missing,
 unreadable, or blank. It never falls back to the other memory version.
 
+# Delivered prompts in turn summaries
+
+Set `turn/start.toolOutput.kind` to `delegation` for a prompt from another
+thread, `automation` for a scheduled prompt, or `toolResult` for an ordinary
+result. The corresponding `functionCallOutput` history item carries the same
+kind. Omitting `kind` or passing `null` preserves legacy detection.
+
+Delegations and automations require a string in `toolOutput.output`.
+`turn/start` rejects content arrays for both, even if they contain only
+`input_text` items. Ordinary tool results can still contain arrays and media.
+To send a user prompt with images, use `turn/start.input`.
+
+Both prompt kinds can open a turn summary when their text is nonblank and
+only context compaction precedes them. When a delivery steers an active turn,
+the server sets `isSteer: true` on the history item. A steer keeps its kind
+and cannot open the summary. Neither field changes the model's input or the
+authority of the output.
+
+Thread previews and the TUI show delegated prompts and the instructions from
+Desktop cron and heartbeat runs. The TUI labels these runs “Sent by scheduled
+task”. Both surfaces skip empty or unrecognized automation prompts to avoid
+showing scheduling metadata. History and turn summaries retain the original
+output.
+
 # Thread metadata pages (experimental)
 
 Clients using `experimentalApi: true` can request `thread/turns/list` with
@@ -318,22 +342,18 @@ the choice unset. Ephemeral threads cannot save it.
 Use `thread/metadata/update` for later changes. This preference does not select
 `turn/start.cyberAccessProgram` or grant access to an access program.
 
-With `experimentalApi`, a client preparing a thread for later use can pass
-`daybreakProgramPropagationEnrolled: false` to `thread/start` to opt that root
-out of the propagation experiment. A managed requirement to enable propagation
-takes precedence. Omitted, null, or true uses the configured enrollment rule.
-`thread.daybreakProgramPropagationEnrolled` reports actual enrollment for the
-live thread, including in the start response and `thread/started` notification.
-Stored metadata alone yields null. Reusing the same live session preserves its
-enrollment. Starting a new session from storage yields false.
-
 With `daybreak_program_propagation` enabled, automatic goal turns use the
-thread’s current `daybreakEnabled` setting regardless of enrollment, including
-after a restart. If the model requires Daybreak, the turn uses it without
-changing the thread setting. Otherwise, the server selects the program when
-the setting is unset. Native subagents inherit the choice used by the goal
-turn that spawned them. The original turn’s `cyberAccessProgram` does not
-carry over to later goal turns.
+thread’s current `daybreakEnabled` setting, including after a restart. If the
+model requires Daybreak, the turn uses it without changing the thread setting.
+Otherwise, the server selects the program when the setting is unset. Native
+subagents inherit the choice from the spawning turn and resolve it for their
+own model. The original turn’s `cyberAccessProgram` does not carry over to
+later goal turns.
+
+For older experimental clients, `thread.daybreakProgramPropagationEnrolled`
+reports whether propagation was enabled when the live session started. Stored
+metadata alone yields null. The server ignores this field on `thread/start`,
+including when an older client sends `false`.
 
 # Application network policy
 
@@ -1475,3 +1495,37 @@ Tracestate requirements merge individual fields within each member. For example,
 requiring `otel.tracestate.vendor.tenant` preserves an ordinary `vendor.region`.
 Only required fields and edits to their ancestors are protected; sibling fields
 retain their origins and remain writable.
+
+### Gateway workspace announcements
+
+Codex reads organization announcements from the gateway enrolled in trusted requirements.
+
+```toml
+[gateway]
+base_url = "https://gateway.example.com"
+```
+
+Codex uses the gateway's management OAuth session to read announcements, even
+when inference uses an API key or another approved provider. Application network
+policy must permit `/v1/organization-messages`. A standalone `[config_server]`
+leaves ChatGPT workspace headlines unchanged.
+
+`account/workspaceMessages/read` includes `gateway: { scopeId,
+dismissedMessageId }` for enrolled clients, or `gateway: null` otherwise.
+Announcements are informational: they never block starting or resuming work,
+including when the gateway is slow or unavailable. App-server transports never
+prompt for announcement acknowledgment.
+
+Render the announcement as text and allow it to be closed. Call
+`account/organizationMessages/dismiss` with the displayed `scopeId` and `messageId`
+to remember dismissal in `organization-message-dismissals.json` under the server's
+`CODEX_HOME`. This only writes local state; nothing is uploaded and no gateway
+request is needed. Desktop and CLI sharing that home share dismissal. Separate
+machines/homes have separate state. The scope includes the gateway, workspace and
+authenticated employee. A changed publication has a new ID and appears again.
+Missing or damaged local state may show the current announcement again.
+
+Clients should load notices asynchronously and leave work available on errors.
+Poll only while actively presenting this feature (for example, once per minute
+while the window is visible). Deploy client and app-server versions supporting
+the read and dismiss contract together.

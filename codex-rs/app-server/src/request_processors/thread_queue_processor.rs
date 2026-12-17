@@ -255,11 +255,12 @@ impl ThreadQueueRequestProcessor {
         if loaded_thread.is_none() {
             return Err(invalid_request("resume the thread before starting a queued message"));
         }
-        let item = self
+        let mut item = self
             .service()?
             .claim_manual(thread_id, &id, client_id)
             .await
             .map_err(queue_error)?;
+        let daybreak = item.take_daybreak();
         let mut queued = api_queued_submission(item)?;
         queued.input.append(&mut turn.input);
         turn.input = queued.input;
@@ -268,7 +269,13 @@ impl ThreadQueueRequestProcessor {
         }
         validate_user_input_image_urls(&turn.input)?;
         let response = processor
-            .submit_turn(request_id.clone(), turn, client_name, client_version, Some(id))
+            .submit_turn(
+                request_id.clone(),
+                turn,
+                client_name,
+                client_version,
+                Some((id, daybreak)),
+            )
             .await?;
         Ok(ThreadQueueStartResponse {
             turn: response.turn,

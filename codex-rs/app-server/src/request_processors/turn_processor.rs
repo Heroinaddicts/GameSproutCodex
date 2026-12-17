@@ -2,6 +2,7 @@ use super::thread_input::can_accept_direct_input;
 use super::thread_input::ensure_direct_input_allowed;
 use super::*;
 use chrono::Utc;
+use codex_app_server_protocol::FunctionCallOutputKind;
 use codex_app_server_protocol::ImageReference as V2ImageReference;
 use codex_app_server_protocol::ThreadEnvironmentAttachParams;
 use codex_app_server_protocol::ThreadEnvironmentAttachResponse;
@@ -11,6 +12,7 @@ use codex_app_server_protocol::ThreadGuardianReviewResponse;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadPrepareApprovedPlanParams;
 use codex_app_server_protocol::ThreadPrepareApprovedPlanResponse;
+use codex_core::QueuedDaybreak;
 use codex_core::StartIfIdleSubmission;
 use codex_core::guardian_review::RecordedReviewMode;
 use codex_protocol::AgentPath;
@@ -49,6 +51,24 @@ pub(super) fn validate_user_input_image_urls(
         return Err(invalid_request(REMOTE_IMAGE_URL_ERROR));
     }
     Ok(())
+}
+
+pub(super) fn parse_injected_items(
+    values: Vec<serde_json::Value>,
+) -> Result<Vec<InjectedResponseItem>, JSONRPCErrorError> {
+    let items = values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            serde_json::from_value::<InjectedResponseItem>(value)
+                .map_err(|err| format!("items[{index}] is not a valid response item: {err}"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid_request)?;
+    for item in &items {
+        validate_response_item_image_urls(std::slice::from_ref(&item.item))?;
+    }
+    Ok(items)
 }
 
 fn validate_response_item_image_urls(items: &[ResponseItem]) -> Result<(), JSONRPCErrorError> {
@@ -679,7 +699,7 @@ impl TurnRequestProcessor {
         params: TurnStartParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
-        queued_id: Option<String>,
+        queued: Option<(String, Option<QueuedDaybreak>)>,
     ) -> Result<TurnStartResponse, JSONRPCErrorError> {
         let (thread_id, thread) =
             self.load_thread(&params.thread_id)
@@ -702,6 +722,15 @@ impl TurnRequestProcessor {
             }
             if tool_output.name.is_empty() {
                 return Err(invalid_request("`toolOutput.name` must not be empty"));
+            }
+            if tool_output
+                .kind
+                .is_some_and(FunctionCallOutputKind::is_prompt)
+                && !matches!(tool_output.output, FunctionCallOutputBody::Text(_))
+            {
+                return Err(invalid_request(
+                    "`toolOutput.output` must be a string when `toolOutput.kind` is `delegation` or `automation`",
+                ));
             }
         }
         let actual_chars = params
@@ -780,10 +809,13 @@ impl TurnRequestProcessor {
                 internal_chat_message_metadata_passthrough: None,
             };
             validate_response_item_image_urls(std::slice::from_ref(&item))?;
-            if tool_output.retain {
+            if tool_output.retain || tool_output.kind.is_some() {
                 TurnInput::AnnotatedResponseItem(AnnotatedResponseItem {
                     item,
-                    annotations: ResponseItemAnnotations { retain: true },
+                    annotations: ResponseItemAnnotations {
+                        retain: tool_output.retain,
+                        kind: tool_output.kind,
+                    },
                 })
             } else {
                 TurnInput::ResponseItem(item)
@@ -829,6 +861,7 @@ impl TurnRequestProcessor {
             )
             .await?;
 
+        let (queued_id, queued_daybreak) = queued.unzip();
         let request = TurnInputRequest::new(input)
             .with_thread_settings(thread_settings)
             .on_start(TurnStartOptions {
@@ -847,9 +880,10 @@ impl TurnRequestProcessor {
             .with_responses_metadata(params.responsesapi_client_metadata)
             .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
             .with_trace(self.request_trace_context(&request_id).await);
-        let submission = if queued_id.is_some() {
+        // A queued message with no saved choice still needs the queue marker.
+        let submission = if let Some(choice) = queued_daybreak {
             thread
-                .start_turn_if_idle(request)
+                .start_turn_if_idle(QueuedDaybreak::attach(request, choice))
                 .await
                 .map(|result| match result {
                     StartIfIdleSubmission::Started {
@@ -1275,16 +1309,7 @@ impl TurnRequestProcessor {
         params: ThreadInjectItemsParams,
     ) -> Result<ThreadInjectItemsResponse, JSONRPCErrorError> {
         let (_, thread) = self.load_thread(&params.thread_id).await?;
-        let items = params
-            .items
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                serde_json::from_value::<InjectedResponseItem>(value)
-                    .map_err(|err| format!("items[{index}] is not a valid response item: {err}"))
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(invalid_request);
+        let items = parse_injected_items(params.items);
         // Only native children need the mailbox exception. Roots keep their existing
         // history injection path, which persists idle input before acknowledging it.
         let config_snapshot = thread.config_snapshot().await;
@@ -1309,9 +1334,6 @@ impl TurnRequestProcessor {
                 .await?;
         }
         let items = items?;
-        for item in &items {
-            validate_response_item_image_urls(std::slice::from_ref(&item.item))?;
-        }
 
         let result = if agent_mail {
             thread

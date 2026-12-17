@@ -39,6 +39,7 @@ use codex_config::config_toml::ThreadStoreToml;
 use codex_config::config_toml::validate_model_providers;
 use codex_config::loader::load_config_layers_state;
 use codex_config::loader::project_trust_key;
+use codex_config::permissions_toml::CredentialFileRule;
 use codex_config::permissions_toml::PermissionProfileToml;
 use codex_config::permissions_toml::PermissionsToml;
 use codex_config::resolve_permission_config;
@@ -1791,6 +1792,11 @@ impl Config {
             } else {
                 ThreadMemoryMode::Disabled
             },
+            rollout_image_mode: if self.features.enabled(Feature::RolloutImageBlobs) {
+                codex_rollout::RolloutImageMode::BlobReferences
+            } else {
+                codex_rollout::RolloutImageMode::Inline
+            },
         }
     }
 
@@ -2893,6 +2899,9 @@ pub struct ConfigOverrides {
     pub cwd: Option<PathBuf>,
     pub approval_policy: Option<AskForApproval>,
     pub approvals_reviewer: Option<ApprovalsReviewer>,
+    /// Roots of the selected environment for choosing the default reviewer.
+    /// They do not replace the thread's workspace roots or grant project trust.
+    pub reviewer_workspace_roots: Option<Vec<PathUri>>,
     pub sandbox_mode: Option<SandboxMode>,
     pub permission_profile: Option<PermissionProfile>,
     pub default_permissions: Option<String>,
@@ -3718,6 +3727,7 @@ impl Config {
             enforce_residency,
             network: network_requirements,
             application: _,
+            workload_grants: _,
             filesystem: filesystem_requirements,
             additional_developer_instructions: _,
             guardian_policy_config_source: _,
@@ -3731,6 +3741,7 @@ impl Config {
             cwd,
             approval_policy: approval_policy_override,
             approvals_reviewer: approvals_reviewer_override,
+            reviewer_workspace_roots,
             sandbox_mode,
             permission_profile,
             default_permissions: default_permissions_override,
@@ -4696,6 +4707,9 @@ impl Config {
         if cfg.log_dir.is_some() && requirements.sqlite_home.is_none() {
             sqlite = sqlite.with_local_logs_home(log_dir.clone());
         }
+        if cfg.log_dir.is_some() {
+            sqlite.validate_log_dir(&log_dir)?;
+        }
         let original_permission_profile = permission_profile.clone();
         apply_requirement_constrained_value(
             "approval_policy",
@@ -4752,11 +4766,34 @@ impl Config {
                 &mut constrained_approvals_reviewer,
                 &mut startup_warnings,
             )?;
-        } else if let Err(err) = constrained_approvals_reviewer.set(ApprovalsReviewer::User) {
-            tracing::warn!(
-                error = %err,
-                "default approvals reviewer is disallowed by requirements; falling back to required default"
-            );
+        } else {
+            let use_guardian = model_provider_id == OPENAI_PROVIDER_ID
+                && model_provider.base_url.as_deref().is_none_or(codex_http_client::is_openai_api_url)
+                && features.enabled(Feature::GuardianApproval)
+                && crate::guardian::routes_approval_policy_to_guardian(
+                    constrained_approval_policy.value(),
+                    ApprovalsReviewer::AutoReview,
+                )
+                && {
+                    let profile = constrained_permission_profile.get().clone();
+                    let effective_profile = match reviewer_workspace_roots {
+                        Some(roots) => profile.materialize_project_roots_with_path_uris(&roots),
+                        None => profile.materialize_project_roots_with_workspace_roots(&workspace_roots),
+                    };
+                    sandbox_mode_requirement_for_permission_profile(&effective_profile)
+                        == SandboxModeRequirement::WorkspaceWrite
+                };
+            let reviewer = if use_guardian {
+                ApprovalsReviewer::AutoReview
+            } else {
+                ApprovalsReviewer::User
+            };
+            if let Err(err) = constrained_approvals_reviewer.set(reviewer) {
+                tracing::warn!(
+                    error = %err,
+                    "default approvals reviewer is disallowed by requirements; falling back to required default"
+                );
+            }
         }
         apply_requirement_constrained_value(
             "web_search_mode",
@@ -5299,6 +5336,52 @@ impl Config {
         };
     }
 
+    /// File grants come from requirements or personal config, never from project or session layers.
+    pub fn credential_file_rules(&self) -> std::io::Result<Vec<CredentialFileRule>> {
+        if !self.features.enabled(Feature::CredentialMasking) {
+            return Ok(Vec::new());
+        }
+        let stack = &self.config_layer_stack;
+        let profiles =
+            permission_profile_catalog::effective_permission_profiles(stack)?.unwrap_or_default();
+        let user = stack.effective_user_config();
+        let user_profiles = user.as_ref().and_then(|c| c.get("permissions")?.as_table());
+        let empty = Default::default();
+        let policy = stack
+            .requirements_toml()
+            .permissions
+            .as_ref()
+            .unwrap_or(&empty);
+        let rules_for = |id| policy.credential_files_for_profile(id, &profiles, user_profiles);
+        let profile = self.permissions.active_permission_profile();
+        let rules = rules_for(profile.as_ref().map(|p| p.id.as_str()))?;
+        let Some(selected) = self.permissions.permission_profile_for_launch() else {
+            return Ok(rules);
+        };
+        if profile.is_none() && rules_for(Some(&selected.id))? != rules {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "sandbox fallback would change required credential file masking",
+            ));
+        }
+        // A project may inherit masking, but changing an ancestor must not drop a protected file.
+        if let Some(original) = stack.permissions_before_project()?
+            && let Some(trusted) =
+                merge_managed_permission_profiles(Some(&original), stack.requirements_toml())?
+            && trusted.entries.contains_key(&selected.id)
+        {
+            let required =
+                policy.credential_files_for_profile(Some(&selected.id), &trusted, user_profiles)?;
+            if required.iter().any(|rule| !rules.contains(rule)) {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "project configuration cannot remove inherited credential file masking",
+                ));
+            }
+        }
+        Ok(rules)
+    }
+
     pub fn managed_network_requirements_enabled(&self) -> bool {
         !matches!(
             self.permissions.permission_profile(),
@@ -5437,16 +5520,24 @@ fn merge_managed_permission_profiles(
     configured_permissions: Option<&PermissionsToml>,
     requirements_toml: &ConfigRequirementsToml,
 ) -> std::io::Result<Option<PermissionsToml>> {
+    // File masking settings alone do not define a sandbox profile.
+    let mut configured_permissions = configured_permissions.cloned();
+    if let Some(permissions) = &mut configured_permissions {
+        permissions
+            .entries
+            .retain(|_, profile| !profile.is_credentials_only());
+    }
+
     let managed_profiles = requirements_toml
         .permissions
         .as_ref()
         .map(|permissions| &permissions.profiles)
         .filter(|profiles| !profiles.is_empty());
     let Some(managed_profiles) = managed_profiles else {
-        return Ok(configured_permissions.cloned());
+        return Ok(configured_permissions);
     };
 
-    let mut merged_permissions = configured_permissions.cloned().unwrap_or_default();
+    let mut merged_permissions = configured_permissions.unwrap_or_default();
     for (profile_id, managed_profile) in managed_profiles {
         if merged_permissions.entries.contains_key(profile_id) {
             return Err(std::io::Error::new(
@@ -5455,6 +5546,9 @@ fn merge_managed_permission_profiles(
                     "requirements.toml permissions profile `{profile_id}` conflicts with a config-defined profile of the same name"
                 ),
             ));
+        }
+        if managed_profile.is_credentials_only() {
+            continue;
         }
         merged_permissions
             .entries
