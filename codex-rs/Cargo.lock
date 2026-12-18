@@ -2974,7 +2974,7 @@ dependencies = [
  "codex-utils-path-uri",
  "codex-utils-redacted-string",
  "codex-windows-sandbox",
- "core-foundation 0.9.4",
+ "core-foundation 0.10.1",
  "dns-lookup",
  "dunce",
  "futures",
@@ -6007,7 +6007,7 @@ dependencies = [
 name = "codex-utils-sleep-inhibitor"
 version = "0.0.0"
 dependencies = [
- "core-foundation 0.9.4",
+ "core-foundation 0.10.1",
  "libc",
  "tracing",
  "windows-sys 0.61.2",
