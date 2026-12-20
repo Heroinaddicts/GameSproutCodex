@@ -13,6 +13,59 @@ use crate::spawn_pipe_process;
 use crate::spawn_pipe_process_no_stdin;
 use crate::spawn_pty_process;
 
+// Exercise the real pipe launcher in a fresh session. Keep the process-wide
+// opt-in out of the normal test runner and check both default and managed mode.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_managed_pipe_session() -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let server = std::process::id() as libc::pid_t;
+    // SAFETY: getsid only reads process metadata.
+    if !std::env::args_os().any(|arg| arg == "--exact") || unsafe { libc::getsid(0) } != server {
+        let mut isolated = std::process::Command::new(std::env::current_exe()?);
+        isolated.args(["--exact", "tests::macos_managed_pipe_session"]);
+        // SAFETY: setsid is async-signal-safe and runs before exec.
+        unsafe {
+            isolated.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        assert!(isolated.status()?.success());
+        return Ok(());
+    }
+    for managed in [false, true] {
+        if managed {
+            crate::pipe::enable_managed_pipe_groups()?;
+        }
+        let spawned = spawn_pipe_process_no_stdin(
+            "/bin/zsh",
+            &["-fc".into(), "echo $$; exec /bin/sleep 20".into()],
+            Path::new("/"),
+            &HashMap::new(),
+            &None,
+            &[],
+        )
+        .await?;
+        let (session, mut output, exit) = combine_spawned_output(spawned);
+        let timeout = tokio::time::Duration::from_secs(5);
+        let message = tokio::time::timeout(timeout, output.recv()).await??;
+        let pid = std::str::from_utf8(&message)?
+            .trim()
+            .parse::<libc::pid_t>()?;
+        // SAFETY: query only the shell started by this test.
+        let (group, sid) = unsafe { (libc::getpgid(pid), libc::getsid(pid)) };
+        session.terminate();
+        tokio::time::timeout(timeout, exit).await??;
+        assert_eq!(group, pid);
+        assert_eq!(sid, if managed { server } else { pid });
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 #[path = "windows_tests.rs"]
 mod windows_tests;

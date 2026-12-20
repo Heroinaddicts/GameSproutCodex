@@ -79,6 +79,97 @@ pub(in crate::app) fn buffer_text(buffer: &Buffer) -> String {
 }
 
 #[tokio::test]
+async fn terminal_file_links_require_current_local_thread_metadata() {
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let id = ThreadId::new();
+    app.right_click_paste_environment.wsl = false;
+    let mut session = crate::app::tests::test_thread_session(id, app.config.cwd.to_path_buf());
+    let local = codex_app_server_protocol::ThreadEnvironment {
+        environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.into(),
+        cwd: session.cwd.clone().into(),
+        runtime_workspace_roots: vec![],
+    };
+    let mut remote = local.clone();
+    remote.environment_id = "other".into();
+    for (environments, expected) in [
+        (vec![], None),
+        (vec![remote.clone()], None),
+        (vec![local.clone(), remote], None),
+        (vec![local], Some(session.cwd.clone())),
+    ] {
+        session.default_environment_cwd =
+            crate::session_state::default_environment_cwd(&environments);
+        app.configure_test_session(session.clone());
+        app.ensure_thread_channel(id);
+        assert_eq!(app.terminal_file_link_workspace(id), expected);
+        assert_eq!(app.chat_widget.has_preview_workspace(), expected.is_some());
+    }
+    app.right_click_paste_environment.wsl = true;
+    assert_eq!(app.terminal_file_link_workspace(id), None);
+}
+
+#[tokio::test]
+async fn terminal_file_links_recover_on_live_settings_without_recovering_history() -> Result<()> {
+    use crate::app::app_server_event_targets::tests::test_thread_settings;
+    use codex_app_server_client::AppServerEvent;
+    use codex_app_server_protocol::ServerNotification;
+    use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
+
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    app.right_click_paste_environment.wsl = false;
+    let server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let owner = server.backend_id();
+    app.bind_test_backend(owner);
+    let id = ThreadId::new();
+    let mut settings = test_thread_settings();
+    settings.environments = Some(vec![codex_app_server_protocol::ThreadEnvironment {
+        environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.into(),
+        cwd: settings.cwd.clone(),
+        runtime_workspace_roots: vec![],
+    }]);
+    let cwd = settings.cwd.to_inferred_path_uri().unwrap();
+    app.configure_test_session(crate::app::tests::test_thread_session(
+        id,
+        cwd.to_path_buf(),
+    ));
+    app.ensure_thread_channel(id);
+    let update = ThreadSettingsUpdatedNotification {
+        thread_id: id.to_string(),
+        thread_settings: settings,
+    };
+    app.chat_widget.on_thread_settings_updated(update.clone());
+    assert_eq!(app.terminal_file_link_workspace(id), Some(cwd.clone()));
+    let event = |update| {
+        AppServerEvent::ServerNotification(Box::new(ServerNotification::ThreadSettingsUpdated(
+            update,
+        )))
+    };
+
+    app.note_backend_stream_gap(owner);
+    app.chat_widget.on_thread_settings_updated(update.clone());
+    assert_eq!(app.terminal_file_link_workspace(id), None);
+    let mut partial = update.clone();
+    partial.thread_settings.environments = None;
+    Box::pin(app.handle_app_server_event(&server, event(partial))).await;
+    assert_eq!(app.terminal_file_link_workspace(id), None);
+
+    Box::pin(app.handle_app_server_event(&server, event(update.clone()))).await;
+    assert_eq!(app.terminal_file_link_workspace(id), Some(cwd));
+    assert!(app.ensure_thread_channel(id).history_may_be_incomplete);
+    let mut removed = update.clone();
+    removed.thread_settings.environments = Some(vec![]);
+    Box::pin(app.handle_app_server_event(&server, event(removed))).await;
+    app.chat_widget.on_thread_settings_updated(update.clone());
+    assert_eq!(app.terminal_file_link_workspace(id), None);
+
+    Box::pin(app.handle_app_server_event(&server, event(update))).await;
+    app.note_backend_stream_gap(owner);
+    assert_eq!(app.terminal_file_link_workspace(id), None);
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn external_writer_escape_returns_to_command_center_without_editing() -> Result<()> {
     for (detailed, scrolled, offline) in [
         (false, false, false),
@@ -452,6 +543,7 @@ async fn owned_transcript_reserves_a_row_above_the_composer() -> Result<()> {
             app.transcript_cells = vec![Arc::new(crate::history_cell::new_view_image_tool_call(
                 "detail-image".to_string(),
                 codex_utils_path_uri::LegacyAppPathString::from_string("assets/detail-image.png"),
+                /*owner*/ None,
             ))];
             app.open_transcript_overlay(&mut tui);
             assert!(app.overlay.is_none() && app.transcript_view.is_detailed());
@@ -764,7 +856,7 @@ async fn owned_details_keep_the_composer_cursor_and_screen() -> Result<()> {
     app.chat_widget
         .set_pet_image_support_for_tests(crate::pets::PetImageSupport::Supported(protocol));
     app.transcript_cells
-        .push(Arc::new(history_cell::new_image_generation_call(
+        .push(Arc::new(crate::test_support::image_generation_cell(
             "image-call".to_string(),
             "completed",
             Some("Preview".to_string()),
@@ -1335,8 +1427,7 @@ async fn inline_transcript_scroll_burst_moves_once_per_input_on_the_next_frame()
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.open_transcript_overlay(&mut tui);
-    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)
-        .await?;
+    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)?;
     let initial = row_containing(&tui, "line 30");
     for event in [
         // Already at the bottom, so this tick must not cancel a later upward tick.
@@ -1353,12 +1444,10 @@ async fn inline_transcript_scroll_burst_moves_once_per_input_on_the_next_frame()
         )),
         mouse(MouseEventKind::ScrollUp, /*column*/ 1, /*row*/ 1),
     ] {
-        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)
-            .await?;
+        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)?;
         assert_eq!(row_containing(&tui, "line 30"), initial);
     }
-    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)
-        .await?;
+    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)?;
     assert_eq!(row_containing(&tui, "line 30"), initial + 3);
 
     // Leaving prompt browsing restores a taller footer before the next frame.
@@ -1370,8 +1459,7 @@ async fn inline_transcript_scroll_burst_moves_once_per_input_on_the_next_frame()
         TuiEvent::Key(KeyCode::PageUp.into()),
         TuiEvent::Draw,
     ] {
-        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)
-            .await?;
+        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)?;
     }
     // The previous page ends immediately above the 18 rows that were visible.
     assert_eq!(row_containing(&tui, "line 19"), last_row);
@@ -1387,8 +1475,7 @@ async fn inline_transcript_scroll_burst_moves_once_per_input_on_the_next_frame()
             TuiEvent::Key(KeyCode::Up.into()),
             TuiEvent::Draw,
         ] {
-            app.handle_backtrack_overlay_event(&mut tui, &mut server, event)
-                .await?;
+            app.handle_backtrack_overlay_event(&mut tui, &mut server, event)?;
         }
         assert_eq!(row_containing(&tui, "line 30"), initial + 1);
     }
@@ -1403,8 +1490,7 @@ async fn inline_transcript_scroll_burst_moves_once_per_input_on_the_next_frame()
         TuiEvent::Key(KeyCode::Up.into()),
         TuiEvent::Draw,
     ] {
-        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)
-            .await?;
+        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)?;
     }
     assert_eq!(row_containing(&tui, "line 30"), initial + 4);
     server.shutdown().await?;
@@ -1421,8 +1507,7 @@ async fn inline_scroll_reversal_resumes_following_across_a_prompt_boundary() -> 
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.open_transcript_overlay(&mut tui);
-    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)
-        .await?;
+    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)?;
     let Some(Overlay::Transcript(overlay)) = &mut app.overlay else {
         panic!("expected an open transcript");
     };
@@ -1433,8 +1518,7 @@ async fn inline_scroll_reversal_resumes_following_across_a_prompt_boundary() -> 
         TuiEvent::Key(KeyCode::Down.into()),
         TuiEvent::Draw,
     ] {
-        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)
-            .await?;
+        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)?;
     }
     let Some(Overlay::Transcript(overlay)) = &app.overlay else {
         panic!("expected an open transcript");
@@ -1468,8 +1552,7 @@ async fn inline_transcript_search_draws_and_escape_precedes_backtrack() -> Resul
         TuiEvent::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
         TuiEvent::Draw,
     ] {
-        app.handle_backtrack_overlay_event(&mut tui, &mut app_server, event)
-            .await?;
+        app.handle_backtrack_overlay_event(&mut tui, &mut app_server, event)?;
     }
     let rendered = buffer_text(crate::custom_terminal::test_support::last_rendered_buffer(
         &tui.terminal,
@@ -1482,8 +1565,7 @@ async fn inline_transcript_search_draws_and_escape_precedes_backtrack() -> Resul
         &mut tui,
         &mut app_server,
         TuiEvent::Key(KeyCode::Enter.into()),
-    )
-    .await?;
+    )?;
     assert!(
         matches!(&app.overlay, Some(Overlay::Transcript(overlay)) if overlay.has_active_interaction() && !overlay.is_search_editing())
     );
@@ -1509,8 +1591,7 @@ async fn inline_transcript_search_draws_and_escape_precedes_backtrack() -> Resul
             /*is_first_line*/ false,
         ))),
     )?;
-    app.handle_backtrack_overlay_event(&mut tui, &mut app_server, TuiEvent::Draw)
-        .await?;
+    app.handle_backtrack_overlay_event(&mut tui, &mut app_server, TuiEvent::Draw)?;
     let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
     let highlighted = buffer
         .content()
@@ -1524,15 +1605,13 @@ async fn inline_transcript_search_draws_and_escape_precedes_backtrack() -> Resul
         &mut tui,
         &mut app_server,
         TuiEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-    )
-    .await?;
+    )?;
     assert!(!app.backtrack.overlay_preview_active);
     app.handle_backtrack_overlay_event(
         &mut tui,
         &mut app_server,
         TuiEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-    )
-    .await?;
+    )?;
     assert!(app.backtrack.overlay_preview_active);
     app.close_transcript_overlay(&mut tui);
     app_server.shutdown().await?;

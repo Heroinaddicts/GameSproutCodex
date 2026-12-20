@@ -220,14 +220,27 @@ impl App {
             pane.cancel_hidden_document_primary(/*visible*/ false);
         }
         let input_state = self.chat_widget.capture_thread_input_state();
-        if self.threads.overview.is_unused_startup(active_id)
-            && (input_state
+        let has_draft = self.chat_widget.has_pending_submission()
+            || input_state
                 .as_ref()
-                .is_some_and(ThreadInputState::has_unsent_input)
+                .is_some_and(ThreadInputState::has_unsent_input);
+        let key = self.thread_view_key(active_id);
+        let overview = &mut self.threads.overview;
+        overview.update_draft(active_id, has_draft);
+        if overview.blank_sessions.contains_key(&active_id)
+            && !(has_draft
                 || self.chat_widget.thread_name().is_some()
-                || self.backend_draft() != Some(active_id))
+                || self.voice_owner_thread_id() == Some(active_id)
+                || self.current_blank_editor() != Some(active_id))
         {
-            self.threads.overview.unused_startup_thread = None;
+            self.threads
+                .overview
+                .pending_blank_releases
+                .entry(key)
+                .or_default();
+        } else {
+            self.threads.overview.clear_unused_startup(active_id);
+            self.threads.overview.pending_blank_releases.remove(&key);
         }
         let recap_progress = self.recap.progress();
         if let Some(channel) = self.threads.thread_event_channels.get_mut(&active_id) {
@@ -435,9 +448,8 @@ impl App {
                     approval,
                 )))
             }
-            ServerRequest::FileChangeRequestApproval { params, .. } => Some(
-                ThreadInteractiveRequest::Approval(ApprovalRequest::ApplyPatch(
-                    ApplyPatchApprovalRequest {
+            ServerRequest::FileChangeRequestApproval { params, .. } => {
+                let approval = ApplyPatchApprovalRequest {
                     thread_id,
                     thread_label,
                     id: params.item_id.clone(),
@@ -445,16 +457,16 @@ impl App {
                     cwd: self
                         .thread_cwd(thread_id)
                         .await
-                        .and_then(|cwd| cwd.to_abs_path().ok())
-                        .unwrap_or_else(|| self.config.cwd.clone()),
+                        .map(|cwd| cwd.to_path_buf()),
                     changes: self
                         .thread_file_change_changes(thread_id, &params.turn_id, &params.item_id)
                         .await
-                        .map(crate::app_server_approval_conversions::file_update_changes_to_display)
                         .unwrap_or_default(),
-                    },
-                )),
-            ),
+                };
+                Some(ThreadInteractiveRequest::Approval(
+                    ApprovalRequest::ApplyPatch(approval),
+                ))
+            }
             ServerRequest::McpServerElicitationRequest { request_id, params } => {
                 if let Some(params) = AppLinkViewParams::from_url_app_server_request(
                     thread_id,
@@ -529,7 +541,9 @@ impl App {
                     request_id.clone(),
                     params.clone(),
                 )?;
-                Some(ThreadInteractiveRequest::Approval(ApprovalRequest::Permissions(request)))
+                Some(ThreadInteractiveRequest::Approval(
+                    ApprovalRequest::Permissions(request),
+                ))
             }
             _ => None,
         })
@@ -572,7 +586,7 @@ impl App {
         self.chat_widget
             .add_to_history(history_cell::new_patch_event(
                 request.changes.clone(),
-                &request.cwd,
+                request.cwd.as_deref().unwrap_or_else(|| Path::new("")),
             ));
     }
 
@@ -752,18 +766,17 @@ impl App {
     }
 
     /// Fetch one local cross-session message history entry for the requesting thread.
-    pub(super) async fn lookup_message_history_entry(
-        &mut self,
+    pub(super) fn lookup_message_history_entry(
+        &self,
         thread_id: ThreadId,
         offset: usize,
         log_id: u64,
-    ) -> Result<()> {
+    ) {
         let history_config = codex_message_history::HistoryConfig::new(
             self.local_settings.codex_home.clone(),
             &self.local_settings.history,
         );
-        let app_event_tx = self.app_event_tx.clone();
-        tokio::spawn(async move {
+        self.app_event_tx.send_when_ready(async move {
             let entry_opt = tokio::task::spawn_blocking(move || {
                 codex_message_history::lookup(log_id, offset, &history_config)
             })
@@ -773,31 +786,29 @@ impl App {
                 None
             });
 
-            app_event_tx.send(AppEvent::ThreadHistoryEntryResponse {
+            AppEvent::ThreadHistoryEntryResponse {
                 thread_id,
                 event: HistoryLookupResponse::Entry {
                     offset,
                     log_id,
                     entry: entry_opt.map(|entry| entry.text),
                 },
-            });
+            }
         });
-        Ok(())
     }
 
     /// Fetch one bounded local cross-session history batch for the requesting thread.
-    pub(super) async fn lookup_message_history_batch(
-        &mut self,
+    pub(super) fn lookup_message_history_batch(
+        &self,
         thread_id: ThreadId,
         cursor: codex_message_history::HistoryBatchCursor,
         log_id: u64,
-    ) -> Result<()> {
+    ) {
         let history_config = codex_message_history::HistoryConfig::new(
             self.local_settings.codex_home.clone(),
             &self.local_settings.history,
         );
-        let app_event_tx = self.app_event_tx.clone();
-        tokio::spawn(async move {
+        self.app_event_tx.send_when_ready(async move {
             let event = match tokio::task::spawn_blocking(move || {
                 codex_message_history::lookup_batch(log_id, cursor, &history_config)
             })
@@ -829,9 +840,8 @@ impl App {
                 }
             };
 
-            app_event_tx.send(AppEvent::ThreadHistoryEntryResponse { thread_id, event });
+            AppEvent::ThreadHistoryEntryResponse { thread_id, event }
         });
-        Ok(())
     }
 
     pub(super) async fn try_submit_active_thread_op_via_app_server(
@@ -1292,6 +1302,7 @@ impl App {
                 notification,
                 ServerNotification::TurnStarted(_)
                     | ServerNotification::TurnCompleted(_)
+                    | ServerNotification::ItemStarted(_)
                     | ServerNotification::ItemCompleted(_)
             )
             && (focused || retained)
@@ -1842,6 +1853,9 @@ impl App {
             );
             self.queue_sidebar_agent_discovery();
         }
+        if !turns.is_empty() {
+            self.threads.overview.established_tasks.insert(thread_id);
+        }
         self.threads.overview.hidden_threads.remove(&thread_id);
         self.threads.overview.threads.entry(thread_id).or_default();
         self.upsert_agent_picker_thread(
@@ -2150,6 +2164,7 @@ impl App {
         let keep_composer = self.chat_widget.cloud_connection_pending();
         let live = snapshot.events.iter().filter_map(ThreadBufferedEvent::turn);
         let turns = snapshot.turns.iter().chain(live);
+        let mut saved_questions = None;
         if keep_composer {
             let editor = &mut self.chat_widget;
             let id = editor.cloud_input_turn();
@@ -2160,8 +2175,7 @@ impl App {
                 editor.record_cloud_interrupt(&id);
             }
             if editor.thread_stream_disconnected || editor.needs_question_answer_history() {
-                let ended = owner.is_none_or(|t| t.status != TurnStatus::InProgress);
-                editor.recover_questions(&snapshot.turns, ended);
+                saved_questions = editor.prepare_question_replay(&snapshot.turns);
             }
         } else if let Some(input) = snapshot.input_state.as_mut() {
             input.reconcile_reopened_queue(turns.clone());
@@ -2204,12 +2218,21 @@ impl App {
             editor.reconcile_cloud_input(&confirmed_message_ids);
             editor.restore_interrupted_cloud_queue(turns);
         } else {
+            saved_questions = snapshot
+                .input_state
+                .as_mut()
+                .and_then(|input| input.questions.take());
             let mode = ThreadInputStateRestoreMode {
                 preserve_in_flight_turn: true,
             };
             self.chat_widget
                 .restore_thread_input_state(snapshot.input_state, mode);
         }
+        self.chat_widget.seed_question_owner(
+            saved_questions
+                .as_ref()
+                .or_else(|| recovered_input.as_ref()?.questions.as_ref()),
+        );
         if keep_composer || !snapshot.turns.is_empty() {
             self.thread_views
                 .current_mut()
@@ -2230,6 +2253,7 @@ impl App {
             }
         }
         reasoning_replay.restore(&mut self.chat_widget);
+        self.chat_widget.restore_replayed_questions(saved_questions);
         if should_buffer_replay {
             self.app_event_tx
                 .send(AppEvent::EndInitialHistoryReplayBuffer);

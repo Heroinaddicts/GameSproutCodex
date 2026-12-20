@@ -931,6 +931,199 @@ async fn hook_failure_blocks_completion_until_recovery() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_cost_budget_includes_native_workers_and_renews() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let test = super::current_time_reminder::with_sleep_clock(test_codex())
+        .with_config(|config| {
+            configure_scenario_catalog(config);
+            config
+                .features
+                .enable(Feature::Collab)
+                .expect("enable agents");
+            config
+                .features
+                .enable(Feature::MultiAgentV2)
+                .expect("enable native V2");
+            config.model_reasoning_effort = None;
+            let model = config
+                .model_catalog
+                .as_mut()
+                .expect("catalog")
+                .models
+                .iter_mut()
+                .find(|model| Some(&model.slug) == config.model.as_ref())
+                .expect("test model");
+            model.default_reasoning_level = Some(ReasoningEffort::Persistent);
+            model.tool_mode = Some(ToolMode::Direct);
+            let messages = model.model_messages.get_or_insert_default();
+            messages.persistent_instructions = Some("Check the balance.".into());
+            messages.persistent_cost_budget = Some(
+                serde_json::from_value(json!({
+                    "initial_budget": 100_000,
+                    "cost_per_second": 0.5,
+                    "cost_per_prefill_token": 0.1,
+                    "cost_per_decode_token": 0.2,
+                    "refresh_interval_seconds": 43_200,
+                }))
+                .expect("cost budget"),
+            );
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let mut root = ev_completed_with_tokens("root", /*total_tokens*/ 1_010);
+    root["response"]["usage"]["input_tokens"] = json!(1_000);
+    root["response"]["usage"]["output_tokens"] = json!(10);
+    let mut worker = ev_completed_with_tokens("worker", /*total_tokens*/ 90);
+    worker["response"]["usage"]["input_tokens"] = json!(40);
+    worker["response"]["usage"]["output_tokens"] = json!(50);
+    let mut check = ev_completed_with_tokens("check", /*total_tokens*/ 100);
+    check["response"]["usage"]["input_tokens_details"] = json!({"cached_tokens": 25});
+    let sleep = |id: &str, seconds: u64, usage| {
+        let args = json!({"duration_ms": seconds * 1000});
+        sse(vec![
+            ev_function_call_with_namespace(id, "clock", "sleep", &args.to_string()),
+            usage,
+        ])
+    };
+    let requests = mount_sse_sequence(
+        &server,
+        vec![
+            sleep("root", /*seconds*/ 60, root),
+            sse(vec![
+                ev_function_call_with_namespace(
+                    "spawn",
+                    "collaboration",
+                    "spawn_agent",
+                    r#"{"task_name":"worker","fork_turns":"none","message":"Check the report."}"#,
+                ),
+                ev_function_call_with_namespace("wait", "collaboration", "wait_agent", "{}"),
+                ev_completed("spawn"),
+            ]),
+            sleep("worker", /*seconds*/ 60, worker),
+            sse(vec![ev_assistant_message("report", "Done."), check]),
+            sleep("renew", 43_200 - 120, ev_completed("renew")),
+            sse(vec![ev_completed("done")]),
+            sse(vec![ev_completed("late")]),
+        ],
+    )
+    .await;
+    let mut children = test.thread_manager.subscribe_thread_created();
+    test.submit_text_turn(
+        "Wait a minute, delegate the report check, then wait until twelve hours have elapsed.",
+    )
+    .await?;
+    // A delayed assignment from an older root turn must not pick up the latest balance.
+    let worker_id = children.recv().await?;
+    let worker = test.thread_manager.get_thread(worker_id).await?;
+    wait_for_event(&worker, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    let late = TurnInputRequest::user_input(vec![text("Finish the earlier task.")]).on_start(
+        codex_core::TurnStartOptions {
+            parent_turn_id: Some("previous-parent".into()),
+            root_turn_id: Some("previous-root".into()),
+            ..Default::default()
+        },
+    );
+    worker.start_or_steer_turn(late).await?;
+    wait_for_event(&worker, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    let mut requests = requests.requests();
+    let root_id = test.session_configured.thread_id.to_string();
+    requests
+        .sort_by_key(|request| request.header("thread-id").as_deref() != Some(root_id.as_str()));
+    // Two minutes cost 60 for time, 12 for 60 decoded tokens and 7.5 for 75 uncached input tokens.
+    insta::assert_snapshot!(context_snapshot::format_request_history_snapshot(
+        "Root and worker share one balance and each gets a free opening prompt. The root renews after twelve hours.",
+        &requests,
+        &ContextSnapshotOptions::default().rewrite_known_segments(),
+    ), @r#"
+    Scenario: Root and worker share one balance and each gets a free opening prompt. The root renews after twelve hours.
+
+    ## Window 1
+    -- request 1 (turn) --
+    00:message/developer:
+        <MODEL_INSTRUCTIONS>
+    01:message/developer[3]:
+        [01] <PERMISSIONS_INSTRUCTIONS>
+        [02] <persistent_mode>
+            Check the balance.
+            </persistent_mode>
+        [03] <tools>
+            Deferred tool namespaces:
+            - message_user: Ask the user questions.
+            </tools>
+    02:message/developer:
+        <MULTI_AGENT_ROLE>
+    03:message/developer:
+        <MULTI_AGENT_MODE>
+    04:message/user:
+        Wait a minute, delegate the report check, then wait until twelve hours have elapsed.
+    05:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-17 17:34:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>100000.000 cost units remaining in budget.</budget_reminder>
+    -- request 2 (turn) --
+    06:function_call/clock.sleep:{"duration_ms":60000}
+    07:function_call_output:Wall time: <DURATION> seconds
+        Sleep completed.
+    08:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-17 17:35:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>99968.000 cost units remaining in budget.</budget_reminder>
+    -- request 3 (turn) --
+    09:function_call/collaboration.spawn_agent:{"fork_turns":"none","message":"Check the report.","task_name":"worker"}
+    10:function_call/collaboration.wait_agent:{}
+    11:function_call_output:{"task_name":"/root/worker"}
+    12:function_call_output:{"message":"Wait completed.","timed_out":false}
+    13:agent_message
+    14:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-17 17:36:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>99920.500 cost units remaining in budget.</budget_reminder>
+    -- request 4 (turn) --
+    15:function_call/clock.sleep:{"duration_ms":43080000}
+    16:function_call_output:Wall time: <DURATION> seconds
+        Sleep completed.
+    17:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-18 05:34:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>100000.000 cost units remaining in budget.</budget_reminder>
+
+    ## Window 2 (after request 4: input diverged at item 02, settings changed (tools))
+    -- request 5 (turn) --
+    00:message/developer:
+        <MODEL_INSTRUCTIONS>
+    01:message/developer[3]:
+        [01] <PERMISSIONS_INSTRUCTIONS>
+        [02] <persistent_mode>
+            Check the balance.
+            </persistent_mode>
+        [03] <tools>
+            Deferred tool namespaces:
+            - message_user: Ask the user questions.
+            </tools>
+    02:message/developer:
+        <MULTI_AGENT_ROLE>
+    03:message/developer:
+        <MULTI_AGENT_MODE>
+    04:agent_message
+    05:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-17 17:35:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>99968.000 cost units remaining in budget.</budget_reminder>
+    -- request 6 (turn) --
+    06:function_call/clock.sleep:{"duration_ms":60000}
+    07:function_call_output:Wall time: <DURATION> seconds
+        Sleep completed.
+    08:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-17 17:36:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>99928.000 cost units remaining in budget.</budget_reminder>
+    -- request 7 (turn) --
+    09:message/assistant:
+        Done.
+    10:message/user:
+        Finish the earlier task.
+    11:message/developer:
+        <current_time_reminder>It is 2026-06-18 05:34:15 UTC.</current_time_reminder>
+    "#);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn persistent_deadline_refreshes_only_on_new_turns() -> Result<()> {
     use codex_protocol::openai_models::PersistentTurnBudget;
 
@@ -5352,10 +5545,12 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
 enum ExecCatalogRefresh {
     Hybrid,
     Metadata,
+    DirectNamespaces,
 }
 
 #[test_case::test_case(ExecCatalogRefresh::Hybrid; "hybrid mode")]
 #[test_case::test_case(ExecCatalogRefresh::Metadata; "exec metadata refresh")]
+#[test_case::test_case(ExecCatalogRefresh::DirectNamespaces; "direct namespace withdrawals")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefresh) -> Result<()> {
     use codex_models_manager::manager::RefreshStrategy;
@@ -5364,7 +5559,8 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
     skip_if_no_network!(Ok(()));
     let (release_background, background_gate) = oneshot::channel();
     let (release_foreground, foreground_gate) = oneshot::channel();
-    let (streaming, _completions) = start_streaming_sse_server(vec![
+    let direct = matches!(change, ExecCatalogRefresh::DirectNamespaces);
+    let mut responses = vec![
         vec![compaction_chunk(
             /*gate*/ None,
             vec![
@@ -5402,8 +5598,13 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
                 ev_completed_with_tokens("answer-response", /*total_tokens*/ 3_000),
             ],
         )],
-    ])
-    .await;
+    ];
+    if direct {
+        let done = |id| vec![compaction_chunk(/*gate*/ None, vec![ev_completed(id)])];
+        responses.insert(0, done("initial"));
+        responses.insert(3, done("maps"));
+    }
+    let (streaming, _completions) = start_streaming_sse_server(responses).await;
     let model_server = wiremock::MockServer::start().await;
     let mut catalog = bundled_models_response()?;
     let model = catalog
@@ -5411,7 +5612,11 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
         .iter_mut()
         .find(|model| model.slug == "gpt-6-astra")
         .expect("bundled Astra model");
-    model.tool_mode = Some(ToolMode::CodeModeOnly);
+    model.tool_mode = Some(if direct {
+        ToolMode::Direct
+    } else {
+        ToolMode::CodeModeOnly
+    });
     model.supports_image_detail_original = false;
     mount_models_once_with_etag(&model_server, catalog.clone(), "\"exec-mode-v1\"").await;
     let model_catalog_url = format!("{}/models", model_server.uri());
@@ -5425,6 +5630,13 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
         ],
         test_env().await?,
         move |config| {
+            if direct {
+                config.allow_persistent_dynamic_tool_updates = true;
+                config
+                    .features
+                    .enable(Feature::DirectToolNamespaceUpdates)
+                    .expect("enable direct tool namespace updates");
+            }
             config
                 .features
                 .disable(Feature::UnifiedImageBudget)
@@ -5437,9 +5649,32 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
     .await?;
     test.codex.ensure_rollout_materialized().await;
 
+    let collections =
+        |names: &[&str]| {
+            names.iter().map(|name| serde_json::from_value::<DynamicToolSpec>(json!({
+            "type": "namespace", "name": name, "description": "Read a collection.",
+            "tools": [{
+                "type": "function", "name": "list", "description": "List the collection.",
+                "inputSchema": {"type": "object", "properties": {}}
+            }]
+        }))).collect::<serde_json::Result<Vec<_>>>()
+        };
+    if direct {
+        test.codex
+            .replace_dynamic_tools(collections(&["old", "drafts", "books"])?)
+            .await?;
+        test.submit_text_turn("Connect the collections.").await?;
+        test.codex
+            .replace_dynamic_tools(collections(&["books"])?)
+            .await?;
+    }
     test.submit_text_turn("Draft the launch notes.").await?;
     let timeout = Duration::from_secs(/*secs*/ 20);
-    tokio::time::timeout(timeout, streaming.wait_for_request_count(/*count*/ 2)).await?;
+    tokio::time::timeout(
+        timeout,
+        streaming.wait_for_request_count(if direct { 3 } else { 2 }),
+    )
+    .await?;
     // Refresh the same model while the prepared result is still pending.
     let model = catalog
         .models
@@ -5447,6 +5682,17 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
         .find(|model| model.slug == "gpt-6-astra")
         .expect("bundled Astra model");
     match change {
+        ExecCatalogRefresh::DirectNamespaces => {
+            // Only books is in the rebuilt prefix. Maps is declared and withdrawn in
+            // the suffix, and drafts reconnects while the old prefix is still visible.
+            test.codex
+                .replace_dynamic_tools(collections(&["maps"])?)
+                .await?;
+            test.submit_text_turn("Switch to maps.").await?;
+            test.codex
+                .replace_dynamic_tools(collections(&["drafts"])?)
+                .await?;
+        }
         ExecCatalogRefresh::Hybrid => model.tool_mode = Some(ToolMode::CodeMode),
         ExecCatalogRefresh::Metadata => {
             model.supports_image_detail_original = true;
@@ -5475,7 +5721,11 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
             "Check who can finish the notes.",
         )]))
         .await?;
-    tokio::time::timeout(timeout, streaming.wait_for_request_count(/*count*/ 3)).await?;
+    tokio::time::timeout(
+        timeout,
+        streaming.wait_for_request_count(if direct { 5 } else { 3 }),
+    )
+    .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::ItemCompleted(event)
         if matches!(&event.item, TurnItem::AgentMessage(message) if message.id == "team-check"))
@@ -5508,13 +5758,15 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
         .iter()
         .map(|body| serde_json::from_slice::<serde_json::Value>(body))
         .collect::<serde_json::Result<Vec<_>>>()?;
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), if direct { 6 } else { 4 });
     let history = test
         .codex
         .load_history(/*include_archived*/ false)
         .await?
         .items;
-    let input = requests[3]["input"].as_array().expect("request input");
+    let input = requests.last().expect("request after async compaction")["input"]
+        .as_array()
+        .expect("request input");
     let compaction = input
         .iter()
         .position(|item| item["encrypted_content"] == "ASYNC_LAUNCH_CHECKPOINT")
@@ -5542,6 +5794,70 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
         .position(|item| item["type"] == "function_call_output" && item["call_id"] == "team")
         .expect("retained tool output");
     assert!(user < assistant && assistant < call && call < output);
+    let (adoption_index, adopted) = history
+        .windows(2)
+        .enumerate()
+        .find_map(|(index, pair)| match pair {
+            [RolloutItem::Compacted(_), RolloutItem::WorldState(baseline)] if baseline.full => {
+                Some((index, &baseline.state["top_level_tools"]))
+            }
+            _ => None,
+        })
+        .expect("adopted full checkpoint");
+    let changed_hashes: &[&str] = match change {
+        ExecCatalogRefresh::DirectNamespaces => {
+            let saved = adopted["withdrawn"]
+                .as_object()
+                .expect("withdrawn namespaces");
+            assert_eq!(
+                saved.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["books", "maps"]
+            );
+            &["/withdrawn/books", "/withdrawn/maps"]
+        }
+        ExecCatalogRefresh::Hybrid => &["/functions.exec"],
+        ExecCatalogRefresh::Metadata => &["/tools/functions.exec", "/exec/Tool: tools.view_image"],
+    };
+    for path in changed_hashes {
+        let live = history[..adoption_index]
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                RolloutItem::WorldState(patch) if !patch.full => {
+                    patch.state.get("top_level_tools")?.pointer(path)
+                }
+                _ => None,
+            })
+            .and_then(serde_json::Value::as_str)
+            .expect("live catalog update before adoption");
+        assert_eq!(
+            adopted.pointer(path).and_then(serde_json::Value::as_str),
+            Some(live),
+            "{path}"
+        );
+    }
+    if direct {
+        let declarations = |items: &[serde_json::Value]| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    core_test_support::responses::namespace_child_tool(item, "drafts", "list")
+                        .cloned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let original_input = requests[0]["input"]
+            .as_array()
+            .expect("original request input");
+        let original = declarations(original_input);
+        assert_eq!(original.len(), 1);
+        assert_eq!(
+            declarations(input),
+            original,
+            "the first request after adoption needs the full drafts schema"
+        );
+        return Ok(());
+    }
     let [before_adoption, after_adoption] = [&requests[2], &requests[3]].map(|request| {
         request["input"]
             .as_array()
@@ -5560,38 +5876,6 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
                 .map(|declaration| (index, declaration))
         })
         .unzip();
-    let (adoption_index, adopted) = history
-        .windows(2)
-        .enumerate()
-        .find_map(|(index, pair)| match pair {
-            [RolloutItem::Compacted(_), RolloutItem::WorldState(baseline)] if baseline.full => {
-                Some((index, &baseline.state["top_level_tools"]))
-            }
-            _ => None,
-        })
-        .expect("adopted full checkpoint");
-    let changed_hashes: &[&str] = match change {
-        ExecCatalogRefresh::Hybrid => &["/functions.exec"],
-        ExecCatalogRefresh::Metadata => &["/tools/functions.exec", "/exec/Tool: tools.view_image"],
-    };
-    for path in changed_hashes {
-        let live = history[..adoption_index]
-            .iter()
-            .rev()
-            .find_map(|item| match item {
-                RolloutItem::WorldState(patch) if !patch.full => {
-                    patch.state.get("top_level_tools")?.pointer(path)
-                }
-                _ => None,
-            })
-            .and_then(serde_json::Value::as_str)
-            .expect("live exec update before adoption");
-        assert_eq!(
-            adopted.pointer(path).and_then(serde_json::Value::as_str),
-            Some(live),
-            "{path}"
-        );
-    }
     if matches!(change, ExecCatalogRefresh::Metadata) {
         let initial_exec = requests[0]["input"]
             .as_array()

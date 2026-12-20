@@ -36,6 +36,33 @@ enum WindowsChildTerminator {
     Process(u32),
 }
 
+#[cfg(target_os = "macos")]
+static MANAGED_PIPE_GROUPS: OnceLock<()> = OnceLock::new();
+
+/// Opt in only for a dedicated stdio app-server launched as a session leader.
+/// Each command keeps its own cancellable process group. The session lets the
+/// owner reap remaining groups even after an abrupt server exit.
+#[cfg(target_os = "macos")]
+pub fn enable_managed_pipe_groups() -> io::Result<()> {
+    // SAFETY: getsid(0) only queries this process's session.
+    if unsafe { libc::getsid(0) } != std::process::id() as libc::pid_t {
+        return Err(io::Error::other(
+            "managed server requires a private session",
+        ));
+    }
+    MANAGED_PIPE_GROUPS.get_or_init(|| ());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn pipe_process_mode() -> ProcessMode {
+    #[cfg(target_os = "macos")]
+    if MANAGED_PIPE_GROUPS.get().is_some() {
+        return ProcessMode::NewGroup;
+    }
+    ProcessMode::NewSession
+}
+
 struct PipeChildTerminator {
     #[cfg(windows)]
     windows: WindowsChildTerminator,
@@ -157,7 +184,7 @@ async fn spawn_process_with_stdin_mode(
     }
     #[cfg(unix)]
     command
-        .process_mode(ProcessMode::NewSession)
+        .process_mode(pipe_process_mode())
         .descriptor_policy(DescriptorPolicy::Explicit)
         .inherit_fds(inherited_fds);
     #[cfg(target_os = "linux")]

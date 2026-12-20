@@ -4,6 +4,7 @@ use crate::McpRefreshReason;
 use crate::PromptCacheKey;
 use crate::WithTurnExtensionData;
 use crate::runtime_auth::RuntimeAuthSlot;
+use crate::state::ActiveTurn;
 use codex_login::AuthOwner;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -282,6 +283,11 @@ pub(crate) use reasoning_effort::RequestEffortUsage;
 pub(crate) use submission::Submission;
 use submission::SubmissionOp;
 mod cloud_plugins;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the sampling loop lands separately")
+)]
+pub(crate) mod cyber_fallback;
 mod input_origin;
 mod input_queue;
 mod mcp;
@@ -315,6 +321,7 @@ mod token_budget;
 pub(crate) mod turn;
 pub(crate) mod turn_context;
 mod turn_input;
+pub(crate) mod turn_recording;
 mod turn_suspension;
 mod world_state;
 use self::code_mode_warning::unsupported_code_mode_warning;
@@ -691,6 +698,8 @@ impl StepPreparationTiming {
 
 pub(crate) const INITIAL_SUBMIT_ID: &str = "";
 pub(crate) const SUBMISSION_CHANNEL_CAPACITY: usize = 512;
+// Allow short bursts, but avoid queuing a large status on every poll for a stalled client.
+const MCP_PROGRESS_BACKLOG_LIMIT: usize = 8;
 const CYBER_VERIFY_URL: &str = "https://chatgpt.com/cyber";
 const CYBER_SAFETY_URL: &str = "https://developers.openai.com/codex/concepts/cyber-safety";
 
@@ -1059,21 +1068,15 @@ impl Session {
         }
 
         let auth = auth_manager.auth_cached();
-        // Forked subagents keep their parent's activation with the copied history.
-        // Fresh children restore configured preferences before applying startup defaults.
-        let inherits_token_budget = matches!(&conversation_history, InitialHistory::Forked(_))
-            && config.token_budget_startup_config.is_some();
-        if !inherits_token_budget {
-            Arc::make_mut(&mut config)
-                .prepare_token_budget_for_startup()
-                .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
-            // Resolve activation for this runtime, including when resuming saved history.
-            token_budget::apply_experimental_context(
-                Arc::make_mut(&mut config),
-                auth.as_ref(),
-                &model_info,
-            )?;
-            token_budget::apply_model_defaults(Arc::make_mut(&mut config), &model_info);
+        let startup_config = Arc::make_mut(&mut config);
+        startup_config
+            .prepare_token_budget_for_startup()
+            .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
+        token_budget::apply_experimental_context(startup_config, auth.as_ref(), &model_info)?;
+        // Keep the starting model's defaults out of the configuration used to build later turns.
+        let turn_defaults = Arc::clone(&config);
+        if let Some(budget) = token_budget::model_defaults(&config, &model_info) {
+            token_budget::apply_model_defaults(Arc::make_mut(&mut config), budget);
         }
         let configured_config = Arc::clone(&config);
         let inherited =
@@ -1240,7 +1243,7 @@ impl Session {
             thread_name: None,
             disabled_plugin_ids,
             guardian_retention: config.guardian_retention_policy(),
-            original_config_do_not_use: Arc::clone(&config),
+            original_config_do_not_use: turn_defaults,
             metrics_service_name,
             app_server_client_name: None,
             app_server_client_version: None,
@@ -2970,13 +2973,6 @@ impl Session {
     }
 
     pub(crate) async fn emit_turn_started(&self, turn_context: &TurnContext, task_kind: TaskKind) {
-        if turn_context
-            .extension_data
-            .get::<crate::tasks::HostTurnStarted>()
-            .is_some()
-        {
-            return;
-        }
         let event = TurnStartedEvent {
             turn_attribution: (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
             turn_id: turn_context.sub_id.clone(),
@@ -2991,8 +2987,22 @@ impl Session {
             .await;
     }
 
-    /// Persist the event to rollout and send it to clients.
+    /// Persist durable events to rollout and send events to clients.
     pub(crate) async fn send_event(&self, turn_context: &TurnContext, msg: EventMsg) {
+        if let EventMsg::McpToolCallProgress(mut progress) = msg {
+            if self.tx_event.len() >= MCP_PROGRESS_BACKLOG_LIMIT {
+                return;
+            }
+            // Progress is transient. Polling must not wait on history writes.
+            // Inline review forwards the delegate's tool items under the parent turn.
+            progress.turn_id.clone_from(&turn_context.sub_id);
+            self.deliver_event_raw(Event {
+                id: turn_context.sub_id.clone(),
+                msg: EventMsg::McpToolCallProgress(progress),
+            })
+            .await;
+            return;
+        }
         crate::agent::turn_metrics::record_terminal_event(turn_context, &msg);
         if let Some((item_id, started_at_ms)) = msg.guardian_command_start() {
             // The client can see the command before execution. Keep its first start
@@ -3568,7 +3578,7 @@ impl Session {
         let active = self.active_turn.lock().await;
         active
             .as_ref()
-            .and_then(|turn| turn.task.as_ref())
+            .and_then(ActiveTurn::task)
             .filter(|task| task.turn_context.sub_id == sub_id)
             .map(|task| Arc::clone(&task.turn_context))
     }
@@ -3577,7 +3587,7 @@ impl Session {
         &self,
     ) -> Option<(Arc<TurnContext>, CancellationToken)> {
         let active = self.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         Some((
             Arc::clone(&task.turn_context),
             task.cancellation_token.child_token(),
@@ -3840,10 +3850,10 @@ impl Session {
             if let Some(binding) = turn_binding
                 && active
                     .as_ref()
-                    .and_then(|turn| turn.task.as_ref())
+                    .and_then(ActiveTurn::task)
                     .is_none_or(|task| {
                         binding == NetworkApprovalTurn::Originating
-                            && task.turn_context.sub_id != turn_context.sub_id
+                            && !task.turn_context.same_execution(turn_context)
                     })
             {
                 return ReviewDecision::Abort;
@@ -3861,6 +3871,7 @@ impl Session {
                             sender: tx_approve,
                             kind,
                             turn_id: turn_context.sub_id.clone(),
+                            execution: Arc::downgrade(&turn_context.extension_data),
                             command,
                         },
                         proposing_command.then(pause_timeouts),
@@ -3904,7 +3915,8 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         call_id: String,
-        changes: HashMap<PathBuf, FileChange>,
+        changes: HashMap<String, FileChange>,
+        environment_cwd: Option<codex_utils_path_uri::RegisteredPath>,
         reason: Option<String>,
         grant_root: Option<PathBuf>,
     ) -> ReviewDecision {
@@ -3924,6 +3936,7 @@ impl Session {
                             sender: tx_approve,
                             kind: ExecApprovalKind::Command,
                             turn_id: turn_context.sub_id.clone(),
+                            execution: Arc::downgrade(&turn_context.extension_data),
                             command: Default::default(),
                         },
                         /*timeout_pause*/ None,
@@ -3941,6 +3954,7 @@ impl Session {
             turn_id: turn_context.sub_id.clone(),
             started_at_ms: now_unix_timestamp_ms(),
             changes,
+            environment_cwd,
             reason,
             grant_root,
         });
@@ -4282,7 +4296,7 @@ impl Session {
     )> {
         let active = self.active_turn.lock().await;
         let active = active.as_ref()?;
-        let task = active.task.as_ref()?;
+        let task = active.task()?;
         let turn_context = Arc::clone(&task.turn_context);
         let settings = turn_context.next_step_settings.load_full();
         let strict_auto_review = turn_context.strict_auto_review_enabled();
@@ -4327,15 +4341,15 @@ impl Session {
         &self,
         approval_id: &str,
         expected_turn_id: Option<&str>,
-    ) -> Option<(PendingApproval, Option<String>)> {
+    ) -> Option<(PendingApproval, Option<Arc<TurnContext>>)> {
         let active = self.active_turn.lock().await;
         let turn = active.as_ref()?;
-        // A live Cancel interrupts the turn servicing the prompt, which can differ from its origin.
-        let turn_id = turn.task.as_ref().map(|task| &task.turn_context.sub_id);
         let pending = turn
             .take_pending_approval(approval_id, expected_turn_id)
             .await?;
-        Some((pending, turn_id.cloned()))
+        // A live Cancel interrupts the turn servicing the prompt, which can differ from its origin.
+        let serving = turn.task().map(|task| Arc::clone(&task.turn_context));
+        Some((pending, serving))
     }
 
     pub async fn notify_approval(&self, approval_id: &str, decision: ReviewDecision) {
@@ -4779,16 +4793,7 @@ impl Session {
         immediate: Option<(Uuid, &StepPreparationTiming)>,
     ) {
         let selected = Instant::now();
-        let turn_state = {
-            let active_turn = self.active_turn.lock().await;
-            active_turn.as_ref().and_then(|active_turn| {
-                active_turn
-                    .task
-                    .as_ref()
-                    .filter(|task| task.turn_context.sub_id == step_context.turn.sub_id)
-                    .map(|_| Arc::clone(&active_turn.turn_state))
-            })
-        };
+        let turn_state = self.turn_state_for(&step_context.turn).await;
         let retained = turn_state.is_some();
         if let Some(turn_state) = turn_state {
             turn_state.lock().await.last_known_step_context = Some(Arc::clone(step_context));
@@ -5054,10 +5059,18 @@ impl Session {
             }
             let extension_data =
                 codex_extension_api::ExtensionData::new(turn_context.sub_id.clone());
+            if turn_context.config.include_environment_context
+                && let Some(local) = environments.local()
+            {
+                extension_data.insert(codex_extension_api::LocalEnvironmentName(
+                    local.selection.environment_id.clone(),
+                ));
+            }
             extension_data.insert(extension_metrics::from_session_telemetry(
                 session_telemetry.clone(),
             ));
             extension_data.insert_arc(Arc::clone(&settings.model_info.model));
+            extension_data.insert_arc(Arc::clone(&turn_context.config));
             extension_data.insert(Arc::clone(&dynamic_tools));
             // Standalone and hosted search must use the same turn-scoped permission mode.
             extension_data.insert(turn_context.config.web_search_mode.value());
@@ -5940,11 +5953,7 @@ impl Session {
         {
             // Keep the legacy bridge hint when native Notes is disabled. A failed
             // native request must not fall back to the bridge.
-            if !turn_context
-                .config
-                .token_budget
-                .as_ref()
-                .is_some_and(|config| config.use_history_notes_extension)
+            if !turn_context.config.history_notes_enabled()
                 && let Some((text, source_tool_namespace)) = self
                     .services
                     .mcp_runtime
@@ -6206,16 +6215,6 @@ impl Session {
             .thread_extension_data
             .get::<compact::AutoCompactionDisabled>()
             .is_none()
-    }
-
-    pub(crate) async fn request_new_context_window(&self) {
-        let mut state = self.state.lock().await;
-        state.request_new_context_window();
-    }
-
-    pub(crate) async fn take_new_context_window_request(&self) -> bool {
-        let mut state = self.state.lock().await;
-        state.take_new_context_window_request()
     }
 
     pub(crate) async fn start_new_context_window(
@@ -6543,6 +6542,7 @@ impl Session {
         let Some(usage) = usage else {
             return;
         };
+        time_reminder::record_cost_usage(turn_context, sampling_settings, usage);
         let record = self.state.lock().await.record_token_usage(
             self.thread_id,
             turn_context,
@@ -6642,10 +6642,7 @@ impl Session {
                     }
                 }
             };
-            let turn_state = self
-                .input_queue
-                .turn_state_for_sub_id(&self.active_turn, &turn_context.sub_id)
-                .await;
+            let turn_state = self.turn_state_for(turn_context).await;
             if let Some(turn_state) = turn_state {
                 turn_state.lock().await.token_usage_by_model.record(
                     settings.selected_collaboration_mode().model(),
@@ -6900,17 +6897,6 @@ impl Session {
             additional_details: Some(additional_details),
         });
         self.send_event(turn_context, event).await;
-    }
-
-    pub(crate) async fn record_memory_citation_for_turn(&self, sub_id: &str) {
-        let turn_state = self
-            .input_queue
-            .turn_state_for_sub_id(&self.active_turn, sub_id)
-            .await;
-        let Some(turn_state) = turn_state else {
-            return;
-        };
-        turn_state.lock().await.has_memory_citation = true;
     }
 
     pub(crate) fn hooks(&self) -> Arc<Hooks> {

@@ -977,11 +977,16 @@ async fn widget_callbacks_preserve_connection_and_view_addresses() -> Result<()>
     app.app_event_tx = AppEventSender::for_app(tx).for_connection(owner, generation);
     let (key, sender) = add_parked_widget(&mut app, &mut tui);
     let widget = &app.thread_views.get(key).unwrap().chat_widget;
+    let (release, reply) = tokio::sync::oneshot::channel();
+    sender.send_when_ready(async move { reply.await.unwrap() });
     sender.send(AppEvent::FollowTranscript);
     assert_matches!(app.accept_backend_completion(events.try_recv()?), Some(AppEvent::ThreadViewEvent { view_id, .. }) if &view_id == widget.view_id());
     app.backend_event_generations.insert(owner, Uuid::new_v4());
-    sender.send(AppEvent::FollowTranscript);
-    assert!(app.accept_backend_completion(events.try_recv()?).is_none());
+    release.send(AppEvent::FollowTranscript).unwrap();
+    let stale = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await?
+        .expect("worker completion");
+    assert!(app.accept_backend_completion(stale).is_none());
     Ok(())
 }
 
@@ -1988,6 +1993,7 @@ async fn parked_image_links_use_the_originating_workspace() -> Result<()> {
         let image = history_cell::new_view_image_tool_call(
             "view".into(),
             LegacyAppPathString::from_path(&path),
+            Some(&crate::test_support::local_image_uri(&path)),
         );
         let view = app.thread_views.get(key).unwrap();
         let event = view

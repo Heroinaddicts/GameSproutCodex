@@ -131,7 +131,6 @@ use codex_thread_store::ThreadStoreResumePreparation;
 use codex_thread_store::UpdateThreadMetadataParams;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_git_discovery::GitRootDiscovery;
-use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
@@ -608,23 +607,22 @@ struct PreparedChildOrigin {
 // cannot opt a fork, a resumed session or a regular agent into this path.
 struct IsolatedChild {
     parent: ThreadId,
-    ended: futures::future::Shared<BoxFuture<'static, ()>>,
+    ended: tokio_util::sync::CancellationToken,
     claimed: AtomicBool,
 }
 
 impl CodexThread {
     /// The listener waits on this signal alongside the existing native events.
-    pub fn isolated_parent_done(&self) -> Option<futures::future::Shared<BoxFuture<'static, ()>>> {
-        self.thread_extension_data()
-            .get::<IsolatedChild>()
-            .map(|child| child.ended.clone())
+    pub fn isolated_parent_done(&self) -> Option<BoxFuture<'static, ()>> {
+        let child = self.thread_extension_data().get::<IsolatedChild>()?;
+        Some(Box::pin(child.ended.clone().cancelled_owned()))
     }
 
     /// Only an isolated child bound to a parent consumes a one-turn grant.
     pub(crate) fn claim_isolated_turn(&self, explicit_input: bool) -> CodexResult<()> {
         if let Some(child) = self.thread_extension_data().get::<IsolatedChild>()
             && (!explicit_input
-                || child.ended.clone().now_or_never().is_some()
+                || child.ended.is_cancelled()
                 || child.claimed.swap(true, Ordering::AcqRel))
         {
             return Err(CodexErr::InvalidRequest(
@@ -1724,29 +1722,17 @@ impl ThreadManager {
                 "invalid isolated child policy".into(),
             ));
         }
-        let (done, cancelled) = {
+        let ended = {
             let active = parent.session.active_turn.lock().await;
             let task = active
                 .as_ref()
-                .and_then(|turn| turn.task.as_ref())
+                .and_then(|turn| turn.task())
                 .filter(|task| {
-                    task.turn_context.sub_id == parent_turn && !task.cancellation_token.is_cancelled()
+                    task.turn_context.sub_id == parent_turn && !task.isolated_children.is_cancelled()
                 })
                 .ok_or_else(|| CodexErr::InvalidRequest("parent turn is not active".into()))?;
-            // Register under the turn lock. A later turn cannot satisfy this wait.
-            (
-                Arc::clone(&task.done).notified_owned(),
-                task.cancellation_token.clone(),
-            )
+            task.isolated_children.clone()
         };
-        let ended = async move {
-            tokio::select! {
-                () = done => (),
-                () = cancelled.cancelled() => (),
-            }
-        }
-        .boxed()
-        .shared();
         init.insert(IsolatedChild {
             parent: parent_thread_id,
             ended,
@@ -3043,9 +3029,7 @@ impl ThreadManagerState {
             }
             // On resume, limit the parent's environments to those granted to the child.
             if let Some(snapshot) = &mut inherited_environments {
-                snapshot
-                    .environments
-                    .retain(|env| limit.contains(&env.selection().environment_id));
+                snapshot.retain_ids(&limit);
             }
             config.spawn_environment_ids = Some(limit);
         }

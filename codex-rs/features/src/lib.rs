@@ -106,7 +106,7 @@ impl Stage {
 /// Unique features toggled via configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Feature {
-    /// Preview consumer five-hour and weekly allowance history.
+    /// Removed compatibility flag. Consumer plan history is always available in Analytics.
     AnalyticsPlanHistory,
     /// Discover model catalogs for OpenAI API-key authentication.
     ApiKeyModelDiscovery,
@@ -364,6 +364,8 @@ pub enum Feature {
     CommandSessionsWorldState,
     /// Track top-level tool definitions in world state and emit incremental context updates.
     IncrementalTools,
+    /// Withdraw and restore unchanged direct tool namespaces by name.
+    DirectToolNamespaceUpdates,
     /// Publish incremental tool declarations on regular Amazon Bedrock Responses.
     IncrementalToolsLegacy,
     /// Suppress the model ID announcement in incremental context after a model switch.
@@ -894,7 +896,7 @@ impl Features {
                 "skill_env_var_dependency_prompt" | "skill_search" => {
                     continue;
                 }
-                "terminal_resize_reflow" => {
+                "analytics_plan_history" | "terminal_resize_reflow" => {
                     continue;
                 }
                 "use_legacy_landlock" => {
@@ -1272,12 +1274,8 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::AnalyticsPlanHistory,
         audience: Audience::General,
         key: "analytics_plan_history",
-        stage: Stage::Experimental {
-            name: "Analytics plan history",
-            menu_description: "Preview five-hour and weekly allowance history for consumer accounts in /analytics.",
-            announcement: "",
-        },
-        default_enabled: false,
+        stage: Stage::Removed,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::CliResumeAccountCheck,
@@ -2247,6 +2245,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "incremental_tools",
         stage: Stage::Stable,
         default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::DirectToolNamespaceUpdates,
+        audience: Audience::General,
+        key: "direct_tool_namespace_updates",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::IncrementalToolsLegacy,

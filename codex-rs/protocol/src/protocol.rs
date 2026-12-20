@@ -1646,6 +1646,9 @@ pub enum EventMsg {
 
     McpToolCallBegin(McpToolCallBeginEvent),
 
+    /// Transient progress for an existing MCP tool call.
+    McpToolCallProgress(McpToolCallProgressEvent),
+
     McpToolCallEnd(McpToolCallEndEvent),
 
     WebSearchBegin(WebSearchBeginEvent),
@@ -3179,6 +3182,13 @@ pub struct McpToolCallBeginEvent {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, PartialEq)]
+pub struct McpToolCallProgressEvent {
+    pub call_id: String,
+    pub turn_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, PartialEq)]
 pub struct McpToolCallEndEvent {
     /// Identifier for the corresponding McpToolCallBegin that finished.
     pub call_id: String,
@@ -3275,6 +3285,9 @@ pub struct ImageGenerationBeginEvent {
 #[serde_as]
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct ImageGenerationEndEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub saved_path_uri: Option<Box<codex_utils_path_uri::EnvironmentPathUri>>,
     pub call_id: String,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3288,9 +3301,14 @@ pub struct ImageGenerationEndEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub failure: Option<ImageGenerationFailure>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub saved_path: Option<AbsolutePathBuf>,
+    #[serde(
+        default,
+        deserialize_with = "codex_extension_items::image_generation::deserialize_saved_image_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<AbsolutePathBuf>")]
+    #[ts(as = "Option<AbsolutePathBuf>", optional)]
+    pub saved_path: Option<LegacyAppPathString>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<_>", optional)]
     pub input_images: Vec<ImageGenerationInputImage>,
@@ -4184,6 +4202,9 @@ pub struct ExecCommandEndEvent {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct ViewImageToolCallEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
     /// Identifier for the originating tool call.
     pub call_id: String,
     /// Filesystem path resolved for the selected environment.
@@ -4259,6 +4280,9 @@ pub struct StreamInfoEvent {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct PatchApplyBeginEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_cwd: Option<codex_utils_path_uri::RegisteredPath>,
     /// Identifier so this can be paired with the PatchApplyEnd event.
     pub call_id: String,
     /// Turn ID that this patch belongs to.
@@ -4268,19 +4292,25 @@ pub struct PatchApplyBeginEvent {
     /// If true, there was no ApplyPatchApprovalRequest for this patch.
     pub auto_approved: bool,
     /// The changes to be applied.
-    pub changes: HashMap<PathBuf, FileChange>,
+    pub changes: HashMap<String, FileChange>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct PatchApplyUpdatedEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_cwd: Option<codex_utils_path_uri::RegisteredPath>,
     /// Identifier for the originating `apply_patch` tool call.
     pub call_id: String,
     /// Structured file changes parsed from the model-generated patch input so far.
-    pub changes: HashMap<PathBuf, FileChange>,
+    pub changes: HashMap<String, FileChange>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct PatchApplyEndEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_cwd: Option<codex_utils_path_uri::RegisteredPath>,
     /// Identifier for the PatchApplyBegin that finished.
     pub call_id: String,
     /// Turn ID that this patch belongs to.
@@ -4295,7 +4325,7 @@ pub struct PatchApplyEndEvent {
     pub success: bool,
     /// The changes that were applied (mirrors PatchApplyBeginEvent::changes).
     #[serde(default)]
-    pub changes: HashMap<PathBuf, FileChange>,
+    pub changes: HashMap<String, FileChange>,
     /// Completion status for this patch application.
     pub status: PatchApplyStatus,
 }
@@ -5939,9 +5969,10 @@ mod tests {
             turn_id: "turn-1".into(),
             started_at_ms: 0,
             item: TurnItem::FileChange(FileChangeItem {
+                environment_cwd: None,
                 id: "patch-1".into(),
                 changes: [(
-                    PathBuf::from("new.txt"),
+                    "new.txt".into(),
                     FileChange::Add {
                         content: "hello".into(),
                     },
@@ -5962,7 +5993,7 @@ mod tests {
                 assert_eq!(event.call_id, "patch-1");
                 assert_eq!(event.turn_id, "turn-1");
                 assert!(event.auto_approved);
-                assert!(event.changes.contains_key(&PathBuf::from("new.txt")));
+                assert!(event.changes.contains_key("new.txt"));
             }
             _ => panic!("expected PatchApplyBegin event"),
         }
@@ -6049,7 +6080,7 @@ mod tests {
                     }
                 );
                 assert_eq!(
-                    event.saved_path.as_ref().map(AbsolutePathBuf::as_path),
+                    event.saved_path.as_ref().map(LegacyAppPathString::as_path),
                     Some(test_path_buf("/tmp/ig-1.png").as_path())
                 );
             }
@@ -6066,9 +6097,10 @@ mod tests {
             started_at_ms: Some(0),
             completed_at_ms: 0,
             item: TurnItem::FileChange(FileChangeItem {
+                environment_cwd: None,
                 id: "patch-1".into(),
                 changes: [(
-                    PathBuf::from("new.txt"),
+                    "new.txt".into(),
                     FileChange::Add {
                         content: "hello".into(),
                     },
@@ -6091,7 +6123,7 @@ mod tests {
                 assert_eq!(event.stdout, "Done!");
                 assert!(event.success);
                 assert_eq!(event.status, PatchApplyStatus::Completed);
-                assert!(event.changes.contains_key(&PathBuf::from("new.txt")));
+                assert!(event.changes.contains_key("new.txt"));
             }
             _ => panic!("expected PatchApplyEnd event"),
         }

@@ -486,6 +486,32 @@ async fn thread_unsubscribe_preserves_cached_status_before_idle_unload() -> Resu
         .await?;
     assert_eq!(resume.thread.status, ThreadStatus::SystemError);
 
+    // A plain re-subscription can keep the cached failure. A model switch
+    // after detaching the last subscriber must apply the requested model.
+    let thread_id = resume.thread.id;
+    let _: ThreadUnsubscribeResponse = mcp
+        .request(|request_id| ClientRequest::ThreadUnsubscribe {
+            request_id,
+            params: ThreadUnsubscribeParams {
+                thread_id: thread_id.clone(),
+            },
+        })
+        .await?;
+    let switched: ThreadResumeResponse = mcp
+        .request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: thread_id.clone(),
+                model: Some("gpt-5.4".into()),
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(switched.thread.id, thread_id);
+    assert_eq!(switched.model, "gpt-5.4");
+    assert_eq!(switched.thread.turns.len(), 1);
+    assert_eq!(switched.thread.status, ThreadStatus::Idle);
+
     Ok(())
 }
 

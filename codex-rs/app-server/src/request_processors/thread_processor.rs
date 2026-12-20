@@ -5135,12 +5135,16 @@ impl ThreadRequestProcessor {
                     existing_thread.multi_agent_version(),
                     &config_snapshot.session_source,
                 ) && !has_subscribers
-                    && matches!(loaded_status, ThreadStatus::Idle)
+                    && (matches!(loaded_status, ThreadStatus::Idle)
+                        || (matches!(loaded_status, ThreadStatus::SystemError)
+                            && params.model.is_some()))
                     && !is_running
                     && !existing_thread.has_active_turn().await
                 {
-                    // A loaded idle thread is only a cache entry. Shut it down
-                    // before removing it so cold resume cannot duplicate a
+                    // A failed turn may leave SystemError cached after the
+                    // execution has ended. With no subscribers or active turn,
+                    // an explicit model change can reload it just like Idle.
+                    // Shut it down before removal so cold resume cannot duplicate a
                     // thread that timed out during shutdown.
                     match wait_for_thread_shutdown(&existing_thread).await {
                         ThreadShutdownResult::Complete => {
@@ -6846,11 +6850,7 @@ fn paginated_history_list_error(err: ThreadStoreError) -> JSONRPCErrorError {
 }
 
 fn stored_thread_item_to_api_item(stored: codex_thread_store::StoredThreadItem) -> ThreadItem {
-    ThreadItem {
-        payload: stored.payload,
-        started_at_ms: stored.started_at_ms,
-        completed_at_ms: stored.completed_at_ms,
-    }
+    ThreadItem::new(stored.payload, stored.started_at_ms, stored.completed_at_ms)
 }
 
 fn defer_item_output(item: &mut ThreadItemPayload, options: &ThreadItemOutputDeferral) -> bool {

@@ -427,7 +427,9 @@ impl App {
                 let model = crate::app_server_session::ResumeModelSettings::RestoreFromThread;
                 let scope = crate::app_server_session::HistoryHydrationScope::VisibleCloud;
                 let config = settings.config.clone();
-                let prepare = host.prepare_thread_for_navigation(&local, config, id, model, scope);
+                let prepare = host.prepare_thread_for_navigation(
+                    &local, config, id, model, scope, /*fork_parent*/ None,
+                );
                 let prepared = if let Some(mut setup) = setup {
                     let account = bootstrap.get_or_try_init(|| setup.bootstrap(&settings.config));
                     tokio::try_join!(prepare, account)?.0
@@ -567,7 +569,7 @@ impl App {
                 rows.capacity_check = None;
                 if selecting && let Some(channel) = self.threads.thread_event_channels.get_mut(&id)
                 {
-                    channel.history_may_be_incomplete = true;
+                    channel.mark_history_gap();
                 }
                 tracing::warn!(%err, id = %id, "failed to prepare visible Cloud thread");
                 row.retry();

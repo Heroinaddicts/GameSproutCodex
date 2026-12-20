@@ -2817,6 +2817,7 @@ dependencies = [
  "tonic-prost",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 
@@ -3440,9 +3441,12 @@ dependencies = [
  "codex-file-watcher",
  "codex-http-client",
  "codex-linux-sandbox",
+ "codex-login",
+ "codex-model-provider",
  "codex-mxc-sandbox",
  "codex-network-proxy",
  "codex-otel",
+ "codex-plugin-materialization",
  "codex-protocol",
  "codex-sandboxing",
  "codex-shell-command",
@@ -3514,6 +3518,7 @@ dependencies = [
  "codex-config",
  "codex-core",
  "codex-exec-server",
+ "codex-exec-server-test-support",
  "codex-http-client",
  "codex-login",
  "codex-model-provider",
