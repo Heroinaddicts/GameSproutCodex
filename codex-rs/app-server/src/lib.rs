@@ -95,6 +95,8 @@ fn is_unsupported_untrusted_approval_policy_error(err: &std::io::Error) -> bool 
 
 pub use codex_agent_message_board_host::delete_agent_message_boards;
 pub use codex_agent_message_board_host::install_agent_message_board;
+#[cfg(target_os = "macos")]
+pub use codex_utils_pty::pipe::enable_managed_pipe_groups;
 
 mod analytics_utils;
 mod app_info;
@@ -987,6 +989,9 @@ pub async fn run_main_with_transport_options(
     } else {
         None
     };
+    // Keep exporting while the processor drains after the transports stop.
+    let otel_shutdown_token = CancellationToken::new();
+    let otel_shutdown = otel_shutdown_token.clone().drop_guard();
     let otel_reloader_handle = otel_reloader::spawn(
         otel,
         otel_logger_reload_handle,
@@ -994,7 +999,7 @@ pub async fn run_main_with_transport_options(
         config_manager.clone(),
         Arc::clone(&auth_manager),
         default_analytics_enabled,
-        transport_shutdown_token.clone(),
+        otel_shutdown_token,
     );
 
     let outbound_handle = tokio::spawn(async move {
@@ -1139,6 +1144,11 @@ pub async fn run_main_with_transport_options(
                     }
                     let finished = snapshot_finished || shutdown_state.forced();
                     if finished {
+                        codex_rmcp_client::trace_mcp_oauth_shutdown(if shutdown_state.forced() {
+                            "forced_shutdown_requested"
+                        } else {
+                            "shutdown_requested"
+                        });
                         transport_shutdown_token.cancel();
                     }
                     if managed_daemon && shutdown_state.forced() {
@@ -1342,6 +1352,9 @@ pub async fn run_main_with_transport_options(
                 }
             };
 
+            if !transport_shutdown_token.is_cancelled() {
+                codex_rmcp_client::trace_mcp_oauth_shutdown(exit_reason);
+            }
             if let Some(task) = recovery_task {
                 task.abort();
             }
@@ -1380,6 +1393,7 @@ pub async fn run_main_with_transport_options(
     let _ = outbound_handle.await;
 
     transport_shutdown_token.cancel();
+    drop(otel_shutdown);
     let _ = otel_reloader_handle.await;
     for handle in transport_accept_handles {
         let _ = handle.await;

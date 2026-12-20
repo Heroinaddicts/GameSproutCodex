@@ -137,6 +137,7 @@ fn turn_event_serializes_expected_shape() {
             guardian_v2_enabled: true,
             multi_agent_version: codex_protocol::protocol::MultiAgentVersion::V2,
             sandbox_network_access: true,
+            windows_mxc_opt_out: true,
             collaboration_mode: Some("plan"),
             personality: Some("pragmatic".to_string()),
             workspace_kind: Some("projectless".to_string()),
@@ -245,6 +246,7 @@ fn turn_event_serializes_expected_shape() {
                 "guardian_v2_enabled": true,
                 "multi_agent_version": "v2",
                 "sandbox_network_access": true,
+                "windows_mxc_opt_out": true,
                 "collaboration_mode": "plan",
                 "personality": "pragmatic",
                 "workspace_kind": "projectless",
@@ -429,6 +431,7 @@ async fn turn_lifecycle_emits_turn_event() {
             .is_none()
     );
     assert_eq!(payload["event_params"]["guardian_v2_enabled"], json!(false));
+    assert_eq!(payload["event_params"]["windows_mxc_opt_out"], json!(false));
     assert_eq!(payload["event_params"]["ephemeral"], json!(false));
     assert_eq!(payload["event_params"]["workspace_kind"], json!(null));
     assert_eq!(payload["event_params"]["num_input_images"], json!(1));
@@ -593,6 +596,10 @@ async fn turn_event_counts_completed_tool_items() {
             transparent_background: None,
             failure: None,
             saved_path: None,
+            saved_path_display: None,
+            saved_path_uri: Some(Box::new(
+                "env://build/work/image.png".to_owned().try_into().unwrap(),
+            )),
             input_images: Vec::new(),
             imagegen_request_id: Some("req-imagegen-123".to_string()),
             generation_id: Some("gen-image-123".to_string()),
@@ -702,6 +709,7 @@ async fn turn_event_counts_completed_tool_items() {
         .expect("image generation event should be emitted");
     let payload =
         serde_json::to_value(image_generation_event).expect("serialize image generation event");
+    assert_eq!(payload["event_params"]["saved_path_present"], json!(true));
     assert_eq!(
         payload["event_params"]["imagegen_request_id"],
         json!("req-imagegen-123")

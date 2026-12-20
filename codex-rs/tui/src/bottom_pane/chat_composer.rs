@@ -76,6 +76,7 @@
 //! A pending backend handoff uses the basic editor and paste detection while holding submission.
 //! Redraws preserve the paste detector's window so trailing keys stay with the outgoing composer.
 //! Fresh Vim drafts start in Insert; Normal `/` and `?` search the composer.
+//! Insert uses a steady bar. Normal uses a steady block while the draft owns the cursor.
 //! On an empty draft, a standalone Normal `/` enters Insert and opens command completion.
 //! Backspace on an empty Vim search query cancels search and any pending operator.
 //!
@@ -110,7 +111,7 @@
 //! Slash-command dismissal is tracked separately. Pressing `Esc` while the command popup is active
 //! records the first-line `/name` token and keeps the popup closed while that token is unchanged.
 //! Editing the command token clears the dismissal and allows the popup to reopen.
-//! Changes to pet availability refresh an open command popup without selecting a different command.
+//! Changes to pet or account usage availability refresh an open popup without changing selection.
 //! Tab completes a unique shutdown prefix with the usual trailing space, so the next Tab
 //! submits or queues the command. Enter on an unhighlighted partial match leaves the draft intact.
 //! When completion preserves draft text after a shutdown name, popup Enter keeps it editable.
@@ -146,7 +147,8 @@
 //!
 //! # Question Draft Recovery
 //!
-//! Live terminal turns recover typed, unsubmitted question answers into the main composer.
+//! Unsubmitted answers stay in the question panel on success and expire on failure or interruption.
+//! Recovery here is only for previously submitted answers with uncertain delivery.
 //! Each recovered answer follows its original question as a Markdown blockquote, with blank lines
 //! separating questions, answers, and existing text. The append flushes buffered input and dismisses
 //! unused sparkle eligibility. The separator and recovered answer form one Vim edit; large answers
@@ -350,6 +352,7 @@ use crate::key_hint::KeyBinding;
 use crate::key_hint::ShortcutHint;
 use crate::key_hint::has_ctrl_or_alt;
 use codex_message_history::HistoryBatchCursor;
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
@@ -1038,12 +1041,6 @@ impl ChatComposer {
         self.update_slash_command_catalog(|composer| composer.plugins_command_enabled = enabled);
     }
 
-    pub fn set_token_activity_command_enabled(&mut self, enabled: bool) {
-        self.update_slash_command_catalog(|composer| {
-            composer.token_activity_command_enabled = enabled
-        });
-    }
-
     pub fn set_mentions_v2_enabled(&mut self, enabled: bool) {
         self.mentions_v2_enabled = enabled;
         self.history.set_at_mention_restore_enabled(enabled);
@@ -1495,6 +1492,11 @@ impl ChatComposer {
         self.draft.textarea.is_vim_enabled()
     }
 
+    pub(super) fn can_show_interrupt_hint(&self, key: ShortcutHint) -> bool {
+        !matches!(key, ShortcutHint::Single(binding)
+            if binding.parts().0 == KeyCode::Esc && self.is_agent_command())
+    }
+
     pub(super) fn is_agent_command(&self) -> bool {
         !self.draft.is_bash_mode
             && parse_slash_name(self.draft.textarea.text())
@@ -1767,6 +1769,10 @@ impl ChatComposer {
     /// Update the placeholder text without changing input enablement.
     pub(crate) fn set_placeholder_text(&mut self, placeholder: String) {
         self.placeholder_text = placeholder;
+    }
+
+    pub(super) fn blocks_direct_input(&self) -> bool {
+        self.blocks_direct_input
     }
 
     pub(crate) fn set_parent_owned_thread(&mut self) {
@@ -4647,12 +4653,8 @@ impl Renderable for ChatComposer {
         self.cursor_pos_with_options(area, ComposerRenderOptions::default())
     }
 
-    fn cursor_style(&self, _area: Rect) -> crossterm::cursor::SetCursorStyle {
-        if self.draft.textarea.uses_vim_insert_cursor() {
-            crossterm::cursor::SetCursorStyle::SteadyBar
-        } else {
-            crossterm::cursor::SetCursorStyle::DefaultUserShape
-        }
+    fn cursor_style(&self, _area: Rect) -> SetCursorStyle {
+        self.cursor_style_with_options(ComposerRenderOptions::default())
     }
 
     fn desired_height(&self, width: u16) -> u16 {
@@ -4675,6 +4677,24 @@ impl ChatComposer {
 }
 
 impl ChatComposer {
+    pub(super) fn cursor_style_with_options(
+        &self,
+        options: ComposerRenderOptions<'_>,
+    ) -> SetCursorStyle {
+        if options.footer.is_some_and(|footer| footer.is_interactive)
+            || self.draft.textarea.uses_vim_insert_cursor()
+        {
+            SetCursorStyle::SteadyBar
+        } else if !options.unfocused
+            && !self.query_active()
+            && self.draft.textarea.is_vim_normal_mode()
+        {
+            SetCursorStyle::SteadyBlock
+        } else {
+            SetCursorStyle::DefaultUserShape
+        }
+    }
+
     pub(crate) fn render_with_mask(&self, area: Rect, buf: &mut Buffer, mask_char: Option<char>) {
         self.render_with_options(area, buf, mask_char, ComposerRenderOptions::default());
     }
@@ -4881,7 +4901,11 @@ impl ChatComposer {
             let gray = crate::terminal_palette::best_color((128, 128, 128));
             if gray != Color::Reset {
                 block = block
-                    .borders(Borders::TOP | Borders::BOTTOM)
+                    .borders(if options.question_preview {
+                        Borders::BOTTOM
+                    } else {
+                        Borders::TOP | Borders::BOTTOM
+                    })
                     .border_style(gray);
             }
         }
@@ -6596,46 +6620,44 @@ mod tests {
     }
 
     #[test]
-    fn vim_insert_uses_bar_cursor_style() {
-        use crate::render::renderable::Renderable;
-        use crossterm::cursor::SetCursorStyle;
-        use crossterm::event::KeyCode;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::KeyModifiers;
-        use crossterm::queue;
-
-        let (tx, _rx) = unbounded_channel::<AppEvent>();
-        let sender = AppEventSender::new(tx);
-        let mut composer = ChatComposer::new(
-            /*has_input_focus*/ true,
-            sender,
-            /*enhanced_keys_supported*/ true,
-            "Ask Codex to do anything".to_string(),
-            /*disable_paste_burst*/ false,
-        );
-        let area = Rect::new(0, 0, 80, 10);
-        let style_output = |style| {
-            let mut output = Vec::new();
-            queue!(output, style).expect("queue cursor style");
-            output
-        };
-        let default = style_output(SetCursorStyle::DefaultUserShape);
-        let steady_bar = style_output(SetCursorStyle::SteadyBar);
-
-        assert_eq!(style_output(composer.cursor_style(area)), default,);
+    fn vim_cursor_style_tracks_draft_and_search_focus() {
+        let (mut composer, _rx) = new_test_composer();
+        let area = Rect::default();
+        let default = SetCursorStyle::DefaultUserShape;
+        assert_eq!(composer.cursor_style(area), default);
 
         composer.set_vim_enabled(/*enabled*/ true);
-        assert_eq!(style_output(composer.cursor_style(area)), default,);
+        assert_eq!(composer.cursor_style(area), SetCursorStyle::SteadyBlock);
+        let unfocused = ComposerRenderOptions {
+            unfocused: true,
+            ..Default::default()
+        };
+        assert_eq!(composer.cursor_style_with_options(unfocused), default);
 
-        composer.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
-        composer.set_text_content("hey".to_string(), Vec::new(), Vec::new());
-        assert_eq!(style_output(composer.cursor_style(area)), steady_bar);
+        composer.set_text_content("hey".into(), Vec::new(), Vec::new());
+        let styles = [
+            KeyCode::Char('i'),
+            KeyCode::Esc,
+            KeyCode::Char('/'),
+            KeyCode::Esc,
+            KeyCode::Char('R'),
+            KeyCode::Esc,
+        ]
+        .map(|key| {
+            composer.handle_key_event(key.into());
+            format!("{key:?} -> {:?}", composer.cursor_style(area))
+        });
+        insta::assert_snapshot!(styles.join("\n"), @"
+        Char('i') -> SteadyBar
+        Esc -> SteadyBlock
+        Char('/') -> DefaultUserShape
+        Esc -> SteadyBlock
+        Char('R') -> DefaultUserShape
+        Esc -> SteadyBlock
+        ");
 
-        composer.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(style_output(composer.cursor_style(area)), default,);
-
-        composer.handle_key_event(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
-        assert_eq!(style_output(composer.cursor_style(area)), default,);
+        composer.set_vim_enabled(/*enabled*/ false);
+        assert_eq!(composer.cursor_style(area), default);
     }
 
     #[test]

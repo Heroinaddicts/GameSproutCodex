@@ -776,6 +776,177 @@ async fn hosted_corrections_stay_in_order_between_turns(
     Ok(())
 }
 
+fn synchronous_store() -> Arc<GatedCheckpointStore> {
+    let (checkpoints, _checkpoint_requests) = mpsc::unbounded_channel();
+    Arc::new(GatedCheckpointStore {
+        inner: InMemoryThreadStore::default(),
+        policy: CheckpointPolicy::Synchronous,
+        armed: AtomicBool::new(false),
+        arm_on: None,
+        checkpoint_context: None,
+        checkpoints,
+        next_flush: Mutex::default(),
+    })
+}
+
+/// Without a final-answer item the mailbox is still open. A trigger that
+/// arrives during the last flush must start a new turn with the sender's root.
+#[tokio::test]
+async fn trigger_during_final_flush_keeps_its_own_lineage() -> anyhow::Result<()> {
+    let server = responses::start_mock_server().await;
+    let model = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![responses::ev_completed("empty")]),
+            responses::sse(vec![
+                responses::ev_assistant_message("answer", "done"),
+                responses::ev_completed("reply"),
+            ]),
+        ],
+    )
+    .await;
+    let store = synchronous_store();
+    let test = test_codex()
+        .with_thread_store(store.clone())
+        .with_history_mode(ThreadHistoryMode::Legacy)
+        .build_with_auto_env(&server)
+        .await?;
+    let flush = Arc::new(Barrier::new(/*n*/ 2));
+    *store.next_flush.lock().await = Some(Arc::clone(&flush));
+    let TurnInputSubmission::Started { turn_id, .. } = test
+        .codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "start".into(),
+            text_elements: vec![],
+        }]))
+        .await?
+    else {
+        anyhow::bail!("expected a new turn");
+    };
+
+    timeout(Duration::from_secs(10), flush.wait()).await?;
+    let mail = InterAgentCommunication::new(
+        AgentPath::try_from("/root/worker").expect("valid agent path"),
+        AgentPath::root(),
+        vec![],
+        "follow up".into(),
+        /*trigger_turn*/ true,
+    );
+    let request = TurnInputRequest::new(TurnInput::InterAgentCommunication(mail)).on_start(
+        codex_protocol::turn_input::TurnStartOptions {
+            parent_turn_id: Some("sending-turn".into()),
+            root_turn_id: Some("sender-root".into()),
+            ..Default::default()
+        },
+    );
+    let submitted = timeout(
+        Duration::from_secs(10),
+        test.codex.start_or_steer_turn(request),
+    )
+    .await;
+    timeout(Duration::from_secs(10), flush.wait()).await?;
+    assert_eq!(submitted??, TurnInputSubmission::Accepted);
+    wait_for_successful_turn(&test.codex).await;
+    let EventMsg::TurnStarted(next) = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnStarted(_))
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_ne!(next.turn_id, turn_id);
+    assert_eq!(next.root_turn_id.as_deref(), Some("sender-root"));
+    wait_for_successful_turn(&test.codex).await;
+    assert_eq!(model.requests().len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn additional_context_is_replaced_when_a_steer_reopens_the_turn() -> anyhow::Result<()> {
+    use codex_protocol::protocol::AdditionalContextEntry;
+    use codex_protocol::protocol::AdditionalContextKind;
+    use std::collections::BTreeMap;
+
+    let server = responses::start_mock_server().await;
+    let model = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_assistant_message("answer", "done"),
+                responses::ev_completed("first"),
+            ]),
+            responses::sse(vec![responses::ev_completed("second")]),
+        ],
+    )
+    .await;
+    let store = synchronous_store();
+    let test = test_codex()
+        .with_pre_build_hook(|home| {
+            std::fs::write(home.join("AGENTS.md"), "Use concise answers.")
+                .expect("write global instructions");
+        })
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::AdditionalContextGetter)
+                .expect("enable context getter");
+        })
+        .with_thread_store(store.clone())
+        .with_history_mode(ThreadHistoryMode::Legacy)
+        .build_with_auto_env(&server)
+        .await?;
+    let input = |key: &str| {
+        TurnInputRequest::user_input(vec![UserInput::Text {
+            text: format!("Read {key}."),
+            text_elements: Vec::new(),
+        }])
+        .with_additional_context(BTreeMap::from([(
+            key.to_owned(),
+            AdditionalContextEntry::new("private".into(), AdditionalContextKind::Untrusted),
+        )]))
+    };
+    let flush = Arc::new(Barrier::new(/*n*/ 2));
+    *store.next_flush.lock().await = Some(Arc::clone(&flush));
+    let TurnInputSubmission::Started {
+        turn_id,
+        root_turn_id,
+    } = test.codex.start_or_steer_turn(input("one")).await?
+    else {
+        anyhow::bail!("expected a new turn");
+    };
+    timeout(Duration::from_secs(10), flush.wait()).await?;
+    let steer = timeout(
+        Duration::from_secs(10),
+        test.codex.start_or_steer_turn(input("two")),
+    )
+    .await;
+    flush.wait().await;
+    assert_eq!(
+        steer??,
+        TurnInputSubmission::Steered {
+            turn_id,
+            root_turn_id
+        }
+    );
+    wait_for_successful_turn(&test.codex).await;
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].body_contains_text("Use concise answers."));
+    let keys = requests[1]
+        .inputs_of_type("function_call_output")
+        .into_iter()
+        .filter(|item| item["name"] == "deferred_world_state_keys")
+        .map(|item| item["output"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 2);
+    for (index, expected) in keys.iter().zip(["one", "two"]) {
+        let index: serde_json::Value = serde_json::from_str(index.as_str().unwrap())?;
+        assert_eq!(index, json!({"keys": [expected]}));
+    }
+    Ok(())
+}
+
 #[test_case(false; "read_only_steer")]
 #[test_case(true; "steer_with_patch")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -813,16 +984,7 @@ async fn steer_during_final_flush_reaches_the_model_before_turn_completion(
     sequence.push(answer_response("second", "answer to the steer"));
     let expected_requests = sequence.len();
     let responses = responses::mount_sse_sequence(&server, sequence).await;
-    let (checkpoints, _checkpoint_requests) = mpsc::unbounded_channel();
-    let store = Arc::new(GatedCheckpointStore {
-        inner: InMemoryThreadStore::default(),
-        policy: CheckpointPolicy::Synchronous,
-        armed: AtomicBool::new(false),
-        arm_on: None,
-        checkpoint_context: None,
-        checkpoints,
-        next_flush: Mutex::default(),
-    });
+    let store = synchronous_store();
     let test = test_codex()
         .with_config(|config| {
             config

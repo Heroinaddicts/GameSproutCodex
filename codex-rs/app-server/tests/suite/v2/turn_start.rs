@@ -1658,6 +1658,10 @@ async fn turn_start_tracks_thread_originator_in_analytics() -> Result<()> {
             model: Some("mock-model".to_string()),
             thread_source: Some(ThreadSource::User),
             service_name: Some("codex_work_desktop".to_string()),
+            config: Some(HashMap::from([(
+                "windows.allow_mxc".to_string(),
+                json!(false),
+            )])),
             ..Default::default()
         })
         .await?;
@@ -1722,6 +1726,7 @@ async fn turn_start_tracks_thread_originator_in_analytics() -> Result<()> {
     assert_eq!(event["event_params"]["model"], "mock-model");
     assert_eq!(event["event_params"]["model_provider"], "mock_provider");
     assert_eq!(event["event_params"]["sandbox_policy"], "read_only");
+    assert_eq!(event["event_params"]["windows_mxc_opt_out"], true);
     assert_eq!(event["event_params"]["workspace_kind"], "projectless");
     assert_eq!(event["event_params"]["ephemeral"], false);
     assert_eq!(event["event_params"]["thread_source"], "user");
@@ -4310,11 +4315,11 @@ async fn turn_start_file_change_approval_v2() -> Result<()> {
     assert_eq!(params.turn_id, turn.id);
     let resolved_request_id = request_id.clone();
     let expected_readme_path = workspace.join("README.md");
-    let expected_readme_path = expected_readme_path.to_string_lossy().into_owned();
     pretty_assertions::assert_eq!(
         started_changes,
         vec![codex_app_server_protocol::FileUpdateChange {
-            path: expected_readme_path.clone(),
+            path_uri: Some(super::local_file(&expected_readme_path)),
+            path: expected_readme_path.to_string_lossy().into_owned(),
             kind: PatchChangeKind::Add,
             diff: "new line\n".to_string(),
         }]
@@ -5923,11 +5928,11 @@ async fn run_turn_start_file_change_approval_rejection_v2(
     assert_eq!(params.thread_id, thread.id);
     assert_eq!(params.turn_id, turn.id);
     let expected_readme_path = workspace.join("README.md");
-    let expected_readme_path_str = expected_readme_path.to_string_lossy().into_owned();
     pretty_assertions::assert_eq!(
         started_changes,
         vec![codex_app_server_protocol::FileUpdateChange {
-            path: expected_readme_path_str.clone(),
+            path_uri: Some(super::local_file(&expected_readme_path)),
+            path: expected_readme_path.to_string_lossy().into_owned(),
             kind: PatchChangeKind::Add,
             diff: "new line\n".to_string(),
         }]

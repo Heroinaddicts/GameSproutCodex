@@ -1638,22 +1638,25 @@ async fn deferred_mcp_lifecycle_events_keep_fifo_after_stream_finishes() {
         chat.history_render_mode(),
     ));
 
-    chat.on_mcp_tool_call_started(AppServerThreadItemPayload::McpToolCall {
-        environment_id: None,
-        id: "mcp-deferred".to_string(),
-        server: "copilot-bridge".to_string(),
-        tool: "copilot".to_string(),
-        status: codex_app_server_protocol::McpToolCallStatus::InProgress,
-        arguments: json!({"action": "wait"}),
-        app_context: None,
-        mcp_app_resource_uri: None,
-        mcp_app_ui: None,
-        plugin_id: None,
-        read_only_hint: None,
-        result: None,
-        error: None,
-        duration_ms: None,
-    });
+    chat.on_mcp_tool_call_started(
+        AppServerThreadItemPayload::McpToolCall {
+            environment_id: None,
+            id: "mcp-deferred".to_string(),
+            server: "copilot-bridge".to_string(),
+            tool: "copilot".to_string(),
+            status: codex_app_server_protocol::McpToolCallStatus::InProgress,
+            arguments: json!({"action": "wait"}),
+            app_context: None,
+            mcp_app_resource_uri: None,
+            mcp_app_ui: None,
+            plugin_id: None,
+            read_only_hint: None,
+            result: None,
+            error: None,
+            duration_ms: None,
+        },
+        "turn".into(),
+    );
     assert!(!chat.interrupts.is_empty());
 
     chat.stream_controller = None;
@@ -1874,6 +1877,57 @@ async fn thread_snapshot_replayed_turn_started_marks_task_running() {
 }
 
 #[tokio::test]
+async fn cloud_final_answer_replay_keeps_working_until_turn_completion() {
+    let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    let mut turn = app_server_turn(
+        "turn-1",
+        AppServerTurnStatus::InProgress,
+        /*duration_ms*/ None,
+        /*error*/ None,
+    );
+    turn.items.push(ThreadItem::untimed(
+        AppServerThreadItemPayload::AgentMessage {
+            file_environment: None,
+            moderation: None,
+            id: "msg-1".into(),
+            text: "First part".into(),
+            phase: Some(MessagePhase::FinalAnswer),
+            memory_citation: None,
+            delivery: None,
+            questions: None,
+        },
+    ));
+    chat.replay_backend_thread_turns(
+        vec![turn],
+        ReplayKind::ThreadSnapshot,
+        &crate::AppServerTarget::Cloud,
+    );
+    assert!(chat.bottom_pane.is_task_running());
+    let after_replay = chat.bottom_pane.status_indicator_visible();
+    handle_agent_message_delta(&mut chat, " and more.\n");
+    chat.on_commit_tick();
+    let after_delta = chat.bottom_pane.status_indicator_visible();
+    complete_assistant_message(
+        &mut chat,
+        "msg-1",
+        "First part and more.\n",
+        Some(MessagePhase::FinalAnswer),
+    );
+    let after_message = chat.bottom_pane.status_indicator_visible();
+    handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
+    assert_eq!(
+        (
+            after_replay,
+            after_delta,
+            after_message,
+            chat.bottom_pane.status_indicator_visible()
+        ),
+        (true, true, true, false)
+    );
+}
+
+#[tokio::test]
 async fn replayed_in_progress_turn_marks_task_running() {
     for replay_kind in [
         ReplayKind::ResumeInitialMessages,
@@ -2002,7 +2056,8 @@ async fn thread_snapshot_replayed_stream_recovery_restores_previous_status_heade
     assert_eq!(chat.status_state.current_status.header, "Working");
     assert_eq!(chat.status_state.current_status.details, None);
     assert!(chat.status_state.retry_status_header.is_none());
-    assert!(chat.bottom_pane.status_widget().is_none());
+    let status = chat.bottom_pane.status_widget().unwrap();
+    assert_eq!(status.header(), "Working");
     assert!(chat.active_cell_is_stream_tail());
 }
 
@@ -2022,6 +2077,7 @@ async fn stream_recovery_restores_previous_status_header() {
     assert_eq!(chat.status_state.current_status.header, "Working");
     assert_eq!(chat.status_state.current_status.details, None);
     assert!(chat.status_state.retry_status_header.is_none());
-    assert!(chat.bottom_pane.status_widget().is_none());
+    let status = chat.bottom_pane.status_widget().unwrap();
+    assert_eq!(status.header(), "Working");
     assert!(chat.active_cell_is_stream_tail());
 }

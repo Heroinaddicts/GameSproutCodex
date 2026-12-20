@@ -3474,6 +3474,8 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         delivery: None,
         questions: None,
         file_environment: None,
+        content_format: None,
+        rendering: None,
     });
 
     let agent_payload = ThreadItemPayload::from(agent_item);
@@ -3520,6 +3522,8 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         delivery: None,
         questions: None,
         file_environment: None,
+        content_format: None,
+        rendering: None,
     });
 
     assert_eq!(
@@ -3566,6 +3570,8 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             cwd: Some(LegacyAppPathString::from_string(r"C:\analysis\data")),
             workspace_roots: vec![LegacyAppPathString::from_string(r"C:\analysis")],
         }),
+        content_format: None,
+        rendering: None,
     }));
     let wire_item = serde_json::to_value(&async_item).unwrap();
     assert_eq!(
@@ -3842,6 +3848,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     );
 
     let image_view_item = TurnItem::ImageView(ImageViewItem {
+        environment_id: None,
         id: "view-image-1".to_string(),
         path: PathUri::from_abs_path(&test_path_buf("/tmp/view-image.png").abs()),
     });
@@ -3849,15 +3856,17 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     assert_eq!(
         ThreadItemPayload::from(image_view_item),
         ThreadItemPayload::ImageView {
+            path_uri: None,
             id: "view-image-1".to_string(),
             path: LegacyAppPathString::from_abs_path(&test_path_buf("/tmp/view-image.png").abs()),
         }
     );
 
     let file_change_item = TurnItem::FileChange(FileChangeItem {
+        environment_cwd: None,
         id: "patch-1".to_string(),
         changes: [(
-            PathBuf::from("README.md"),
+            "README.md".into(),
             codex_protocol::protocol::FileChange::Add {
                 content: "hello\n".to_string(),
             },
@@ -3875,6 +3884,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         ThreadItemPayload::FileChange {
             id: "patch-1".to_string(),
             changes: vec![FileUpdateChange {
+                path_uri: None,
                 path: "README.md".to_string(),
                 kind: PatchChangeKind::Add,
                 diff: "hello\n".to_string(),

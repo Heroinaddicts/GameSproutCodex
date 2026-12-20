@@ -356,6 +356,7 @@ struct AgentsCommand {
 }
 
 #[derive(Debug, Parser)]
+#[command(mut_arg("worktree", |arg| arg.hide(true)))]
 struct ResumeCommand {
     /// Session id (UUID) or session name. UUIDs take precedence if it parses.
     /// If omitted, use --last to pick the most recent recorded session.
@@ -382,6 +383,7 @@ struct ResumeCommand {
 }
 
 #[derive(Debug, Parser)]
+#[command(mut_arg("worktree", |arg| arg.hide(true)))]
 struct SessionArchiveCommand {
     /// Session id (UUID) or session name. UUIDs take precedence if it parses.
     #[arg(value_name = "SESSION")]
@@ -574,6 +576,11 @@ struct LogoutCommand {
 
 #[derive(Debug, Parser)]
 struct AppServerCommand {
+    /// Keep native pipe commands in the dedicated macOS session owned by AgentApp.
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true)]
+    gamesprout_managed_session: bool,
+
     #[command(flatten)]
     server_startup: codex_utils_cli::ServerStartupOptions,
 
@@ -1134,16 +1141,15 @@ async fn dispatch_cli(
     if (cli.interactive.cloud.enabled || cli.interactive.cloud.environment.is_some())
         && !matches!(
             cli.subcommand,
-            None | Some(Subcommand::Agents(_) | Subcommand::Resume(_) | Subcommand::Exec(_))
+            None | Some(
+                Subcommand::Agents(_)
+                    | Subcommand::Resume(_)
+                    | Subcommand::Fork(_)
+                    | Subcommand::Exec(_)
+            )
         )
     {
-        anyhow::bail!("--cloud supports interactive sessions, agents, resume, and exec");
-    }
-    if let Some(Subcommand::Fork(command)) = &cli.subcommand
-        && (command.config_overrides.0.cloud.enabled
-            || command.config_overrides.0.cloud.environment.is_some())
-    {
-        anyhow::bail!("Cloud does not support fork");
+        anyhow::bail!("--cloud supports interactive sessions, agents, resume, fork, and exec");
     }
     reject_unsupported_worktree_for_subcommand(cli.interactive.shared.worktree, &cli.subcommand)?;
     let server_validation = if let Some(Subcommand::AppServer(server)) = &cli.subcommand {
@@ -1383,6 +1389,8 @@ async fn dispatch_cli(
         }
         Some(Subcommand::AppServer(app_server_cli)) => {
             let AppServerCommand {
+                #[cfg(target_os = "macos")]
+                gamesprout_managed_session,
                 server_startup,
                 startup_config,
                 cloud_skills_snapshot,
@@ -1436,6 +1444,16 @@ async fn dispatch_cli(
                     } else {
                         listen
                     };
+                    #[cfg(target_os = "macos")]
+                    if gamesprout_managed_session {
+                        anyhow::ensure!(
+                            matches!(&transport, codex_app_server::AppServerTransport::Stdio)
+                                && !managed_daemon
+                                && !remote_control,
+                            "managed session requires a private stdio server"
+                        );
+                        codex_app_server::enable_managed_pipe_groups()?;
+                    }
                     let auth = auth.try_into_settings()?;
                     if managed_daemon
                         && matches!(

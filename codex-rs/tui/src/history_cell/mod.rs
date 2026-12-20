@@ -13,7 +13,6 @@
 mod activity_group;
 pub(crate) use activity_group::ActivityGroup;
 
-use crate::diff_model::FileChange;
 use crate::diff_render::create_diff_summary;
 use crate::exec_cell::CommandOutput;
 use crate::exec_cell::OutputLinesParams;
@@ -50,6 +49,7 @@ use crate::wrapping::RtOptions;
 use crate::wrapping::adaptive_wrap_line;
 use crate::wrapping::adaptive_wrap_lines;
 use codex_app_server_protocol::AskForApproval;
+use codex_app_server_protocol::FileUpdateChange;
 use codex_app_server_protocol::McpAuthStatus;
 use codex_app_server_protocol::McpServerStatus;
 use codex_app_server_protocol::McpServerStatusDetail;
@@ -91,6 +91,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(test)]
 use url::Url;
 
 const RAW_DIFF_SUMMARY_WIDTH: usize = 10_000;
@@ -257,6 +258,12 @@ pub(crate) trait HistoryCell: std::fmt::Debug + Send + Sync + Any {
         } else {
             self.compact_hyperlink_lines(width)
         }
+    }
+
+    /// Pending rows can change after leaving the active tail. Native terminals
+    /// must wait for the final result before writing these rows to scrollback.
+    fn is_pending_tool(&self) -> bool {
+        false
     }
 
     /// Output-free descriptions of individual tool invocations, in transcript order.

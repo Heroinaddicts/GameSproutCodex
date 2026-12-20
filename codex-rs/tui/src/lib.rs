@@ -153,7 +153,6 @@ mod attachment_files;
 mod auto_review_denials;
 mod cwd_prompt;
 mod debug_config;
-mod diff_model;
 mod diff_render;
 mod dot;
 mod dynamic_tools;
@@ -631,11 +630,19 @@ pub(crate) async fn start_app_server_for_picker(
 pub(crate) async fn start_embedded_app_server_for_picker(
     config: &Config,
 ) -> color_eyre::Result<AppServerSession> {
+    start_embedded_app_server_for_test(config, Arg0DispatchPaths::default()).await
+}
+
+#[cfg(test)]
+async fn start_embedded_app_server_for_test(
+    config: &Config,
+    arg0_paths: Arg0DispatchPaths,
+) -> color_eyre::Result<AppServerSession> {
     let mut target = AppServerTarget::Embedded;
     // Keep the shared test fixture's frame independent of embedded startup size.
     let app_server = Box::pin(start_app_server(
         &mut target,
-        Arg0DispatchPaths::default(),
+        arg0_paths,
         config.clone(),
         Vec::new(),
         LoaderOverrides::without_managed_config_for_tests(),
@@ -762,13 +769,14 @@ pub(crate) fn resume_source_kinds(include_non_interactive: bool) -> Vec<ThreadSo
     source_kinds
 }
 
-async fn lookup_startup_resume_target(
+async fn lookup_startup_session_target(
+    action: resume_picker::SessionPickerAction,
     app_server: &mut AppServerSession,
     config: &Config,
     id_or_name: &str,
 ) -> color_eyre::Result<Option<resume_picker::SessionTarget>> {
-    // Cloud startup has no attachment for thread/read. Attach by UUID using
-    // thread/resume, resolving names through the Cloud inventory first.
+    // Cloud startup has no attachment for thread/read. Resume or fork by
+    // UUID, resolving names through the Cloud inventory first.
     if app_server.thread_params_mode() == ThreadParamsMode::Cloud {
         if let Ok(thread_id) = ThreadId::from_string(id_or_name) {
             return Ok(Some(resume_picker::SessionTarget {
@@ -793,13 +801,7 @@ async fn lookup_startup_resume_target(
             session_target_from_app_server_thread(app_server.backend_id(), thread)
         }));
     }
-    lookup_session_target_with_app_server(
-        resume_picker::SessionPickerAction::Resume,
-        app_server,
-        config,
-        id_or_name,
-    )
-    .await
+    lookup_session_target_with_app_server(action, app_server, config, id_or_name).await
 }
 
 async fn lookup_session_target_with_app_server(
@@ -1702,7 +1704,7 @@ async fn run_ratatui_app(
             let lookup = startup_draft
                 .run_until(
                     &mut tui,
-                    lookup_session_target_with_app_server(
+                    lookup_startup_session_target(
                         crate::resume_picker::SessionPickerAction::Fork,
                         startup_app_server,
                         &config,
@@ -1723,7 +1725,11 @@ async fn run_ratatui_app(
                     shutdown_app_server_if_present(app_server.take()).await;
                     return missing_session_exit(
                         id_str,
-                        "fork",
+                        if cli.cloud.enabled {
+                            "--cloud fork"
+                        } else {
+                            "fork"
+                        },
                         &mut tui,
                         &mut terminal_restore_guard,
                     );
@@ -1797,7 +1803,12 @@ async fn run_ratatui_app(
         let lookup = startup_draft
             .run_until(
                 &mut tui,
-                lookup_startup_resume_target(startup_app_server, &config, id_str),
+                lookup_startup_session_target(
+                    resume_picker::SessionPickerAction::Resume,
+                    startup_app_server,
+                    &config,
+                    id_str,
+                ),
             )
             .await;
         let target_session = match lookup.map_err(color_eyre::Report::from).flatten() {
@@ -2070,6 +2081,7 @@ async fn run_ratatui_app(
             onboarding::DirectoryTrustOptions {
                 resumed_thread: resumed_thread.as_ref(),
                 cancel: Some(onboarding::TrustCancelAction::StartupOverview),
+                ..Default::default()
             },
             Some(&mut startup_draft),
         )
