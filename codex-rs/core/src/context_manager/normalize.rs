@@ -7,6 +7,7 @@ use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::InputModality;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -20,7 +21,7 @@ use tracing::info;
 const SYNTHETIC_OUTPUT_ID_NAMESPACE: Uuid = Uuid::from_u128(0x90d38d3e_6a5b_4d52_bfe2_2f1e634bfac4);
 
 // Call IDs are scoped to their output kind. Local shell calls use function outputs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum PairKey<'a> {
     Function(&'a str),
     Custom(&'a str),
@@ -56,6 +57,49 @@ fn output_key(item: &ResponseItem) -> Option<PairKey<'_>> {
         } => Some(PairKey::Search(call_id)),
         _ => None,
     }
+}
+
+/// Select completed calls from the original timeline, before prompt normalization
+/// can add synthetic outputs. Match by kind as well as ID and preserve interleaving.
+pub(crate) fn tool_evidence_since(
+    items: &[ResponseItemEnvelope],
+    turn_start: u64,
+    turn: &str,
+) -> Option<Vec<ResponseItemEnvelope>> {
+    let boundary = turn_start.min(super::sampled_through(items));
+    let mut calls = HashMap::new();
+    let mut keep = vec![false; items.len()];
+    for (position, entry) in items.iter().enumerate() {
+        if let Some(key) = call_key(&entry.item) {
+            calls.insert(key, position);
+        } else if let Some(key) = output_key(&entry.item) {
+            let call = calls.remove(&key);
+            let sequence = entry.metadata.as_ref()?.history_sequence?;
+            if sequence > boundary {
+                let call = call?;
+                let proposal = &items[call];
+                // Never move a previous assignment's call or an unmatched
+                // result into this turn, even if a tool reuses an ID.
+                if proposal.item.turn_id() != entry.item.turn_id()
+                    || (sequence > turn_start
+                        && (entry.item.turn_id() != Some(turn)
+                            || proposal.metadata.as_ref()?.history_sequence? <= turn_start))
+                {
+                    return None;
+                }
+                keep[call] = true;
+                keep[position] = true;
+            }
+        }
+    }
+    Some(
+        items
+            .iter()
+            .zip(keep)
+            .filter(|(_, keep)| *keep)
+            .map(|(item, _)| item.clone())
+            .collect(),
+    )
 }
 
 // Index borrowed IDs by kind so each hash table stores only strings.

@@ -308,6 +308,7 @@ async fn run_compact_task_inner_impl(
     // Reuse one client session so turn-scoped state (sticky routing and websocket incremental
     // request tracking) survives retries within this compact turn.
     let mut client_session = sess.services.model_client.new_session();
+    let mut tool_evidence = None;
     let compaction_response = loop {
         // Clone is required because of the loop
         let mut turn_input = history
@@ -385,13 +386,31 @@ async fn run_compact_task_inner_impl(
             }
             Err(e) if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded) => {
                 if turn_input_len > 1 {
-                    // Trim from the beginning to preserve cache (prefix-based) and keep recent messages intact.
-                    error!(
-                        "Context window exceeded while compacting; removing oldest history item. Error: {e}"
-                    );
+                    // A rejected continuation has not sampled the tool results. Keep
+                    // those even on the next pre-turn retry after a failed compact.
+                    if tool_evidence.is_none() {
+                        tool_evidence = crate::context_manager::tool_evidence_since(
+                            history.annotated_items(),
+                            turn_context.history_sequence_at_start,
+                            &turn_context.sub_id,
+                        );
+                    }
+                    // Only shorten this private copy. Removing one item may also
+                    // remove its partner elsewhere, including a protected result.
                     history.remove_first_item();
-                    retry_state = ResponsesStreamRetryState::default();
-                    continue;
+                    let mut remaining = history.annotated_items().iter();
+                    if tool_evidence.as_ref().is_some_and(|pairs| {
+                        pairs
+                            .iter()
+                            .all(|pair| remaining.any(|entry| entry == pair))
+                    }) {
+                        error!(
+                            "Context window exceeded while compacting; trimmed history. Error: {e}"
+                        );
+                        retry_state = ResponsesStreamRetryState::default();
+                        continue;
+                    }
+                    error!("Cannot compact further without losing tool evidence.");
                 }
                 sess.set_total_tokens_full(turn_context.as_ref()).await;
                 return Err(e);
@@ -427,10 +446,10 @@ async fn run_compact_task_inner_impl(
     // Use the final compactor input, so an overflow retry cannot restore discarded input.
     let pending_sequence =
         crate::compact_pending_input::pending_mail_sequence(history.annotated_items());
+    let summary = new_history
+        .pop()
+        .ok_or_else(|| CodexErr::Fatal("local compaction summary is missing".to_string()))?;
     if let Some(first) = pending_sequence {
-        let summary = new_history
-            .pop()
-            .ok_or_else(|| CodexErr::Fatal("local compaction summary is missing".to_string()))?;
         // A client may also have explicitly retained this mail. Use the final
         // compactor input for pending mail so each delivery appears once.
         new_history.retain(|item| !is_retained_pending_mail(item, first));
@@ -453,9 +472,29 @@ async fn run_compact_task_inner_impl(
             COMPACT_USER_MESSAGE_MAX_TOKENS,
             &history.file_audio_durations,
         );
-        new_history =
-            crate::compact_pending_input::insert_summary(new_history, summary, pending_sequence);
     }
+    // The summarizer is not a receipt store. Carry the actual pairs into the
+    // checkpoint after bounded client/mail selection, never as new tool events.
+    let mut summary_before = pending_sequence;
+    if let Some(mut pairs) = tool_evidence {
+        let sequence = |item: &ResponseItemEnvelope| item.metadata.as_ref()?.history_sequence;
+        // A local summary is a user-role boundary for isolated assignments.
+        // Earlier unsampled output must reach the compactor, not cross that
+        // boundary into the next assignment. Preserve the original turn tags.
+        pairs.retain(|item| {
+            item.item.turn_id() == Some(turn_context.sub_id.as_str())
+                && sequence(item).is_some_and(|seq| seq > turn_context.history_sequence_at_start)
+        });
+        let protected = pairs.iter().filter_map(sequence).collect::<HashSet<_>>();
+        if let Some(first) = protected.iter().min().copied() {
+            summary_before = Some(pending_sequence.map_or(first, |mail| mail.min(first)));
+            new_history.retain(|item| sequence(item).is_none_or(|seq| !protected.contains(&seq)));
+            new_history.extend(pairs);
+            new_history.sort_by_key(sequence);
+        }
+    }
+    new_history =
+        crate::compact_pending_input::insert_summary(new_history, summary, summary_before);
     let rendered = world_state.render_full_with_host_roster().await;
     let (window_number, window_ids) = sess.advance_auto_compact_window().await;
     let (updates, world_state_baseline) = sess
