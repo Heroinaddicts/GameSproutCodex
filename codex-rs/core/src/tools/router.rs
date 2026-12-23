@@ -2,7 +2,6 @@ use crate::function_tool::FunctionCallError;
 use crate::responses_metadata::TurnToolNamespacesInfo;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
-#[cfg(test)]
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolCallState;
@@ -74,12 +73,16 @@ impl std::fmt::Debug for ToolCall {
 }
 
 impl ToolCall {
+    fn carries_agent_message(&self) -> bool {
+        matches!(
+            self.tool_name.name.as_str(),
+            "spawn_agent" | "send_message" | "followup_task"
+        )
+    }
+
     pub(crate) fn direct_source(&self) -> ToolCallSource {
         if self.tool_name.namespace.as_deref() == Some("collaboration")
-            && matches!(
-                self.tool_name.name.as_str(),
-                "spawn_agent" | "send_message" | "followup_task"
-            )
+            && self.carries_agent_message()
             && self
                 .encrypted_function_args
                 .as_ref()
@@ -297,6 +300,43 @@ impl ToolRouter {
 
     pub(crate) fn registered_tool(&self, tool_name: &ToolName) -> Option<&RegisteredTool> {
         self.registry.registered_tool(tool_name)
+    }
+
+    /// Resolve missing transport metadata only on a fresh model call. Keep the
+    /// provider item (including recorded review evidence) exactly as received.
+    pub(crate) fn build_model_tool_call(
+        &self,
+        item: &ResponseItem,
+        turn: &TurnContext,
+    ) -> Result<Option<(ToolCall, ToolCallSource)>, FunctionCallError> {
+        let Some(call) = self.build_tool_call(item)? else {
+            return Ok(None);
+        };
+        let source = if let ResponseItem::FunctionCall {
+            encrypted_content,
+            encrypted_function_args,
+            ..
+        } = item
+            && call.carries_agent_message()
+            && let Some(tool) = self.registered_tool(&call.tool_name)
+            && tool.is_trusted
+            && is_native_agent_tool(tool, turn)
+            && turn.provider.info().uses_plaintext_agent_messages()
+        {
+            if encrypted_content.is_some()
+                || encrypted_function_args
+                    .as_ref()
+                    .is_some_and(|args| !args.is_empty())
+            {
+                return Err(FunctionCallError::Fatal(
+                    "This provider cannot deliver protected agent arguments".into(),
+                ));
+            }
+            ToolCallSource::DirectPlaintextMessage
+        } else {
+            call.direct_source()
+        };
+        Ok(Some((call, source)))
     }
 
     #[instrument(level = "trace", skip_all, err)]

@@ -1,9 +1,11 @@
 use super::*;
-use crate::thread_input::InputWaitOutcome as WaitOutcome;
+use crate::agent::host::AgentRuntimeServices;
+use crate::thread_input::InputWaitOutcome;
 use crate::thread_input::subscribe_input_activity;
 use crate::thread_input::wait_for_activity;
 use crate::tools::handlers::multi_agents_spec::WaitAgentTimeoutOptions;
 use crate::tools::handlers::multi_agents_spec::create_wait_agent_tool_v2;
+use codex_protocol::protocol::MultiAgentVersion;
 use codex_tools::ToolSpec;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -85,13 +87,35 @@ impl Handler {
             .await;
 
         let wait_started = Instant::now();
-        let outcome = tokio::time::timeout(
-            Duration::from_millis(timeout_ms as u64),
-            wait_for_activity(activity_rx, pending_activity),
-        )
+        // Workers can still hear from parents and siblings. V3 workers report
+        // results explicitly, so their terminal status is not a delivery fence.
+        let check_tree = turn.multi_agent_version == MultiAgentVersion::V2
+            && turn.parent_thread_id.is_none()
+            && !turn.session_source.is_non_root_agent()
+            && matches!(session.agent_runtime, AgentRuntimeServices::Controller);
+        let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms as u64), async {
+            let settled = async {
+                let counts = session
+                    .services
+                    .local_agent_runtime
+                    .settled_worker_counts(session.thread_id)
+                    .await?;
+                // A notification may have arrived during the snapshot itself.
+                (!session.input_queue.has_pending_mailbox_items()
+                    && matches!(activity_rx.has_changed(), Ok(false)))
+                .then_some(counts)
+            };
+            tokio::select! {
+                biased;
+                // Keep input live even while acquiring the manager's read lock.
+                input = wait_for_activity(activity_rx.clone(), pending_activity) => WaitOutcome::Input(input),
+                Some((completed, failed)) = settled, if check_tree => {
+                    WaitOutcome::Settled { completed, failed }
+                }
+            }
+        })
         .await
-        .unwrap_or(WaitOutcome::TimedOut);
-        // A completed wait may wake for a message, user input, or its timeout.
+        .unwrap_or(WaitOutcome::Input(InputWaitOutcome::TimedOut));
         // Dropped waits do not have an observed outcome and are not included.
         turn.session_telemetry.record_duration(
             "codex.multi_agent.wait.duration_ms",
@@ -99,9 +123,10 @@ impl Handler {
             &[(
                 "outcome",
                 match outcome {
-                    WaitOutcome::MailboxActivity => "mailbox",
-                    WaitOutcome::Steered => "steered",
-                    WaitOutcome::TimedOut => "timed_out",
+                    WaitOutcome::Input(InputWaitOutcome::MailboxActivity) => "mailbox",
+                    WaitOutcome::Input(InputWaitOutcome::Steered) => "steered",
+                    WaitOutcome::Input(InputWaitOutcome::TimedOut) => "timed_out",
+                    WaitOutcome::Settled { .. } => "settled",
                 },
             )],
         );
@@ -141,6 +166,11 @@ struct WaitArgs {
     timeout_ms: Option<i64>,
 }
 
+enum WaitOutcome {
+    Input(InputWaitOutcome),
+    Settled { completed: usize, failed: usize },
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct WaitAgentResult {
     pub(crate) message: String,
@@ -154,19 +184,24 @@ impl WaitAgentResult {
         timeout_ms: i64,
     ) -> Self {
         let message = match outcome {
-            WaitOutcome::MailboxActivity => "Wait completed.",
-            WaitOutcome::Steered => "Wait interrupted by new input.",
-            WaitOutcome::TimedOut => "Wait timed out.",
+            WaitOutcome::Input(InputWaitOutcome::MailboxActivity) => "Wait completed.".to_string(),
+            WaitOutcome::Input(InputWaitOutcome::Steered) => {
+                "Wait interrupted by new input.".to_string()
+            }
+            WaitOutcome::Input(InputWaitOutcome::TimedOut) => "Wait timed out.".to_string(),
+            WaitOutcome::Settled { completed, failed } => format!(
+                "No active agents remain to wait for. Completed: {completed}, failed: {failed}. Check prior messages for results."
+            ),
         };
         let message = match requested_timeout_ms {
             Some(requested_timeout_ms) if requested_timeout_ms < timeout_ms => format!(
                 "{message}\n\nRequested timeout of {requested_timeout_ms}ms was clamped to the minimum of {timeout_ms}ms."
             ),
-            Some(_) | None => message.to_string(),
+            Some(_) | None => message,
         };
         Self {
             message,
-            timed_out: outcome == WaitOutcome::TimedOut,
+            timed_out: matches!(outcome, WaitOutcome::Input(InputWaitOutcome::TimedOut)),
         }
     }
 }

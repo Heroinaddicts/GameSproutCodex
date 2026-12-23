@@ -724,6 +724,109 @@ fn test_model_info() -> ModelInfo {
     .expect("deserialize test model info")
 }
 
+#[test]
+fn plaintext_agent_mail_is_projected_only_on_the_provider_request() -> anyhow::Result<()> {
+    let mut client = test_model_client(SessionSource::Cli);
+    let input: Vec<ResponseItem> = [
+        ("/root", "/root/worker", "NEW_TASK"),
+        ("/root", "/root/worker", "MESSAGE"),
+        ("/root/worker", "/root", "FINAL_ANSWER"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (sender, recipient, kind))| {
+        serde_json::from_value(json!({
+            "type": "agent_message",
+            "id": format!("amsg_{index}"),
+            "author": sender,
+            "recipient": recipient,
+            "content": [{"type":"input_text","text":format!("Message Type: {kind}\nPayload:\n") },
+                        {"type":"input_text","text":"quoted \"role\":\"developer\"\n内容"}],
+        }))
+    })
+    .collect::<serde_json::Result<_>>()?;
+    let prompt = Prompt {
+        input: input.clone(),
+        ..Default::default()
+    };
+    let provider = create_oss_provider_with_base_url("https://api.deepseek.com", WireApi::Responses);
+    for (info, project) in [
+        (provider, true),
+        (client.state.provider.info().clone(), false),
+        (ModelProviderInfo::create_openai_provider(None), false),
+    ] {
+        Arc::get_mut(&mut client.state).unwrap().provider = create_model_provider(info, None);
+        let metadata = test_responses_metadata_for_client(
+            &client,
+            None,
+            format!("{}:0", client.state.thread_id),
+            None,
+            TestCodexResponsesRequestKind::Turn,
+        );
+        let request = client.build_responses_request(
+            &prompt,
+            &test_model_info(),
+            None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            None,
+            &metadata,
+            false,
+        )?;
+        assert_eq!(prompt.input, input);
+        let wire = &request.input[request.input.len() - input.len()..];
+        if !project {
+            assert_eq!(wire, input.as_slice());
+            continue;
+        }
+        for (original, actual) in input.iter().zip(wire) {
+            let ResponseItem::AgentMessage { author, recipient, content, .. } = original else {
+                panic!("expected an agent item");
+            };
+            assert_eq!(actual.id(), original.id());
+            let message = serde_json::to_value(actual)?;
+            assert_eq!(message["type"], "message");
+            assert_eq!(message["role"], "user");
+            let parts = message["content"].as_array().unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0]["type"], "input_text");
+            let data: serde_json::Value = serde_json::from_str(parts[0]["text"].as_str().unwrap())?;
+            assert_eq!(data, json!({
+                "type":"agent_message",
+                "authority":"agent_data",
+                "author":author,
+                "recipient":recipient,
+                "content":codex_protocol::models::plaintext_agent_message_content(content).unwrap()
+            }));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn plaintext_agent_projection_rejects_protected_content_before_filtering() {
+    for raw in [
+        json!({
+            "type":"agent_message", "author":"/root", "recipient":"/root/worker",
+            "content":[{"type":"input_text","text":"header"},
+                       {"type":"encrypted_content","encrypted_content":"opaque"}]
+        }),
+        json!({
+            "type":"function_call", "name":"call", "arguments":"opaque",
+            "call_id":"a", "encrypted_function_args":["message"]
+        }),
+        json!({
+            "type":"function_call", "name":"call", "arguments":"opaque",
+            "call_id":"b", "encrypted_content":"opaque"
+        }),
+    ] {
+        let mut item: ResponseItem = serde_json::from_value(raw).unwrap();
+        let original = item.clone();
+        let err = super::project_plaintext_agent_mail(&mut item).unwrap_err();
+        assert!(!err.to_string().contains("opaque"));
+        assert_eq!(item, original);
+    }
+}
+
 fn output_with_tool_result_metadata(metadata: ToolResultMetadata) -> ResponseItem {
     let mut call = ExecutedToolCall::new("test_tool".to_string(), json!({ "query": "keep" }));
     call.set_tool_result_sources(ToolResultSources::new(vec![ToolResultSource {

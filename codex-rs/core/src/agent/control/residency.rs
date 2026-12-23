@@ -22,6 +22,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::Ordering;
 use tracing::warn;
 
 /// The result of trying to unload one exact MAv2 child runtime.
@@ -233,6 +234,60 @@ impl LocalAgentControl {
 }
 
 impl LocalAgentRuntime {
+    /// A one-shot observation for a native V2 root. None includes unknown state:
+    /// a status alone cannot distinguish a finished turn from a result in transit.
+    pub(crate) async fn settled_worker_counts(&self, root: ThreadId) -> Option<(usize, usize)> {
+        let manager = self.upgrade().ok()?;
+        let threads = manager.threads.read().await;
+        let state = self.residency.state();
+        if state.residents.is_empty()
+            || !state.pending.is_empty()
+            || !self.registry.matches_residents(root, &state.residents)
+        {
+            return None;
+        }
+
+        let mut completed = 0;
+        let mut failed = 0;
+        // Do not wait on a worker or change its residency. Keep the snapshot
+        // stable through the write-receipt check, with no awaits under the gates.
+        let mut guards = Vec::with_capacity(state.residents.len());
+        for id in &state.residents {
+            let thread = threads.get(id)?;
+            let session = &thread.session;
+            // A submitted follow-up holds a residency pin until dispatch. A
+            // finishing task retains its slot while publishing the result.
+            let active = session.active_turn.try_lock().ok()?;
+            if active.is_some()
+                || session.has_outstanding_durable_sleep()
+                || session
+                    .outcome_reporting
+                    .as_ref()
+                    .is_some_and(|report| !report.handoffs.is_empty())
+                || thread.multi_agent_version() != Some(MultiAgentVersion::V2)
+                || !Arc::ptr_eq(&session.services.local_agent_runtime.registry, &self.registry)
+            {
+                return None;
+            }
+            let pin = thread.residency_gate.try_write().ok()?;
+            if session.input_queue.has_pending_mailbox_items() {
+                return None;
+            }
+            match &*thread.subscribe_status().borrow() {
+                AgentStatus::Completed(_) => completed += 1,
+                AgentStatus::Errored(_) => failed += 1,
+                _ => return None,
+            }
+            guards.push((pin, active));
+        }
+        // ResultWrite spans publication into tx_sub, mailbox consumption and
+        // the recipient's history append. An empty mailbox alone is insufficient.
+        if self.unconfirmed_results.load(Ordering::Acquire) != 0 || self.shutdown.is_cancelled() {
+            return None;
+        }
+        Some((completed, failed))
+    }
+
     pub(crate) fn forget_v2_residency(&self, thread_id: ThreadId) {
         self.residency.remove(thread_id);
     }
@@ -437,3 +492,7 @@ async fn is_unloadable(thread: &CodexThread) -> bool {
 #[cfg(test)]
 #[path = "residency_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "wait_tests.rs"]
+mod wait_tests;

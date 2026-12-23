@@ -214,7 +214,7 @@ pub(crate) async fn prepare(
             turn.multi_agent_version,
             Some(child_model_info.as_ref().unwrap_or(turn.model_info())),
         );
-        Some(resolve_usage_hints(
+        let mut hints = resolve_usage_hints(
             &config.multi_agent_v2,
             child_multi_agent_messages,
             !config.update_plan_enabled && config.model_catalog.is_none(),
@@ -223,7 +223,13 @@ pub(crate) async fn prepare(
                 .local_agent_runtime
                 .subagent_limit_override(),
             config.features.enabled(Feature::ConfigTools),
-        ))
+        );
+        if config.model_provider.uses_plaintext_agent_messages()
+            && let Some(role) = &mut hints.subagent
+        {
+            role.use_agent_data(child_multi_agent_messages, &spawn_source, /*proactive*/ false);
+        }
+        Some(hints)
     } else {
         None
     };

@@ -33,7 +33,8 @@ pub(super) fn usage_hint_text(
         subagent_limit,
         turn_context.config.features.enabled(Feature::ConfigTools),
     );
-    match &turn_context.session_source {
+    let source = &turn_context.session_source;
+    let mut role = match source {
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => snapshot.subagent,
         SessionSource::Cli
         | SessionSource::VSCode
@@ -42,7 +43,16 @@ pub(super) fn usage_hint_text(
         | SessionSource::Custom(_)
         | SessionSource::Unknown => snapshot.root,
         SessionSource::Internal(_) | SessionSource::SubAgent(_) => None,
+    }?;
+    if turn_context.provider.info().uses_plaintext_agent_messages() {
+        let proactive = !source.is_non_root_agent()
+            && matches!(
+                effective_multi_agent_mode(step_context),
+                Some(MultiAgentMode::Proactive)
+            );
+        role.use_agent_data(multi_agent_messages, source, proactive);
     }
+    Some(role)
 }
 
 pub(crate) fn resolve_usage_hints(
@@ -113,7 +123,22 @@ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<M
     } else {
         ResolvedModelMessages::from_model(&settings.model_info)
     };
-    let multi_agent_messages = model_messages.multi_agent();
+    resolve_mode(
+        config,
+        model_messages.multi_agent(),
+        &turn_context.session_source,
+        settings.effective_reasoning_effort(),
+        turn_context.provider.info().prefers_proactive_delegation(),
+    )
+}
+
+fn resolve_mode(
+    config: &MultiAgentV2Config,
+    multi_agent_messages: ResolvedMultiAgentMessages<'_>,
+    source: &SessionSource,
+    effort: Option<ReasoningEffort>,
+    prefers_proactive: bool,
+) -> Option<MultiAgentMode> {
     let hint = config
         .multi_agent_mode_hint_text
         .as_deref()
@@ -121,15 +146,21 @@ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<M
     let mut multi_agent_mode = match hint {
         Some(text) => MultiAgentMode::Custom(text.to_owned()),
         None => {
-            let (message, builtin) =
-                if settings.effective_reasoning_effort() == Some(ReasoningEffort::Ultra) {
-                    (multi_agent_messages.proactive, MultiAgentMode::Proactive)
-                } else {
-                    (
-                        multi_agent_messages.explicit,
-                        MultiAgentMode::ExplicitRequestOnly,
-                    )
-                };
+            // The provider changes only the bundled root default. A catalog
+            // with effort-specific instructions keeps its own selection rule.
+            let provider_default = prefers_proactive
+                && !config.disable_native_tools
+                && !source.is_non_root_agent()
+                && multi_agent_messages.explicit.catalog_override().is_none()
+                && multi_agent_messages.proactive.catalog_override().is_none();
+            let (message, builtin) = if effort == Some(ReasoningEffort::Ultra) || provider_default {
+                (multi_agent_messages.proactive, MultiAgentMode::Proactive)
+            } else {
+                (
+                    multi_agent_messages.explicit,
+                    MultiAgentMode::ExplicitRequestOnly,
+                )
+            };
             if config.disable_native_tools {
                 let policy = message
                     .text()
@@ -153,7 +184,7 @@ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<M
         text.push('\n');
     }
 
-    match &turn_context.session_source {
+    match source {
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
         | SessionSource::Cli
         | SessionSource::VSCode
@@ -162,5 +193,86 @@ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<M
         | SessionSource::Custom(_)
         | SessionSource::Unknown => Some(multi_agent_mode),
         SessionSource::Internal(_) | SessionSource::SubAgent(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_protocol::ThreadId;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn provider_default_only_changes_the_native_root() {
+        let config = MultiAgentV2Config::default();
+        let messages = ResolvedModelMessages::bundled().multi_agent();
+        let worker = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: ThreadId::new(),
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: None,
+        });
+        let mode = |source: &SessionSource, effort, preferred| {
+            resolve_mode(&config, messages, source, effort, preferred)
+        };
+        for effort in [None, Some(ReasoningEffort::Medium)] {
+            assert_eq!(
+                mode(&SessionSource::Exec, effort.clone(), true),
+                Some(MultiAgentMode::Proactive)
+            );
+            assert_eq!(
+                mode(&SessionSource::Exec, effort.clone(), false),
+                Some(MultiAgentMode::ExplicitRequestOnly)
+            );
+            assert_eq!(
+                mode(&worker, effort, true),
+                Some(MultiAgentMode::ExplicitRequestOnly)
+            );
+        }
+        assert_eq!(
+            mode(&worker, Some(ReasoningEffort::Ultra), true),
+            Some(MultiAgentMode::Proactive)
+        );
+        assert_eq!(
+            mode(&SessionSource::SubAgent(SubAgentSource::Review), None, true),
+            None
+        );
+        let hosted = MultiAgentV2Config {
+            disable_native_tools: true,
+            ..config
+        };
+        let source = &SessionSource::Cli;
+        assert_eq!(
+            resolve_mode(&hosted, messages, source, None, true),
+            resolve_mode(&hosted, messages, source, None, false)
+        );
+    }
+
+    #[test]
+    fn configured_and_catalog_modes_precede_provider_defaults() {
+        let source = &SessionSource::Cli;
+        let mut config = MultiAgentV2Config::default();
+        let mut messages = ResolvedModelMessages::bundled().multi_agent();
+        messages.explicit = ResolvedMessage::Catalog("explicit");
+        messages.proactive = ResolvedMessage::Catalog("proactive");
+        assert_eq!(
+            resolve_mode(&config, messages, source, None, true),
+            Some(MultiAgentMode::Custom("explicit".into()))
+        );
+        assert_eq!(
+            resolve_mode(&config, messages, source, Some(ReasoningEffort::Ultra), true),
+            Some(MultiAgentMode::Custom("proactive".into()))
+        );
+        messages.hint = Some("catalog");
+        assert_eq!(
+            resolve_mode(&config, messages, source, None, true),
+            Some(MultiAgentMode::Custom("catalog".into()))
+        );
+        config.multi_agent_mode_hint_text = Some(String::new());
+        assert_eq!(
+            resolve_mode(&config, messages, source, None, true),
+            Some(MultiAgentMode::Custom(String::new()))
+        );
     }
 }

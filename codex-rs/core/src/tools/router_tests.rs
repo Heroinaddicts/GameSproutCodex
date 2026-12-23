@@ -50,6 +50,107 @@ use super::tool_log_payload;
 struct ExtensionEchoContributor;
 
 #[tokio::test]
+async fn plaintext_provider_resolves_only_fresh_native_agent_arguments() -> anyhow::Result<()> {
+    use codex_model_provider::create_model_provider;
+    use codex_model_provider_info::WireApi;
+    use codex_model_provider_info::create_oss_provider_with_base_url;
+
+    let target = "https://api.deepseek.com";
+    for (endpoint, namespace, plaintext) in [
+        (target, Some("collaboration"), true),
+        (target, Some("team"), true),
+        (target, None, true),
+        ("https://example.test", Some("collaboration"), false),
+        ("https://example.test", Some("team"), false),
+    ] {
+        let (_, mut turn) = make_session_and_context().await;
+        turn.multi_agent_version = codex_protocol::protocol::MultiAgentVersion::V2;
+        Arc::make_mut(&mut turn.config).multi_agent_v2.tool_namespace = namespace.map(str::to_owned);
+        turn.provider = create_model_provider(
+            create_oss_provider_with_base_url(endpoint, WireApi::Responses),
+            None,
+        );
+        let step = StepContext::for_test(Arc::new(turn));
+        let router = test_tool_router(&step, Vec::new(), Vec::new(), &[]);
+        for name in ["spawn_agent", "send_message", "followup_task"] {
+            let mut raw = json!({
+                "type": "function_call",
+                "namespace": namespace,
+                "name": name,
+                "arguments": r#"{"message":"payload"}"#,
+                "call_id": "call1"
+            });
+            let item = serde_json::from_value(raw.clone())?;
+            let (call, source) = router.build_model_tool_call(&item, &step.turn)?.unwrap();
+            assert_eq!(call.encrypted_function_args, None);
+            if plaintext {
+                assert_eq!(source, ToolCallSource::DirectPlaintextMessage);
+                assert_eq!(tool_log_payload(&call.payload, &source), "[plaintext arguments]");
+            } else {
+                assert_eq!(source, ToolCallSource::Direct);
+            }
+            raw["encrypted_function_args"] = json!([]);
+            let explicit = serde_json::from_value(raw.clone())?;
+            let (call, source) = router.build_model_tool_call(&explicit, &step.turn)?.unwrap();
+            if plaintext {
+                assert_eq!(source, ToolCallSource::DirectPlaintextMessage);
+                for (key, value) in [
+                    ("encrypted_content", json!("opaque")),
+                    ("encrypted_function_args", json!(["message"])),
+                ] {
+                    let mut protected = raw.clone();
+                    protected[key] = value;
+                    let item = serde_json::from_value(protected)?;
+                    assert!(router.build_model_tool_call(&item, &step.turn).is_err());
+                }
+            } else {
+                assert_eq!(source, call.direct_source());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plaintext_provider_does_not_reclassify_dynamic_agent_names() -> anyhow::Result<()> {
+    use codex_model_provider::create_model_provider;
+    use codex_model_provider_info::WireApi;
+    use codex_model_provider_info::create_oss_provider_with_base_url;
+
+    let (_, mut turn) = make_session_and_context().await;
+    turn.multi_agent_version = codex_protocol::protocol::MultiAgentVersion::Disabled;
+    Arc::make_mut(&mut turn.config).multi_agent_v2.tool_namespace = Some("team".into());
+    turn.provider = create_model_provider(
+        create_oss_provider_with_base_url("https://api.deepseek.com", WireApi::Responses),
+        None,
+    );
+    let step = StepContext::for_test(Arc::new(turn));
+    let dynamic = DynamicToolSpec::Namespace(DynamicToolNamespaceSpec {
+        name: "team".into(),
+        description: "External tools".into(),
+        tools: vec![DynamicToolNamespaceTool::Function(DynamicToolFunctionSpec {
+            name: "send_message".into(),
+            description: "External tool".into(),
+            input_schema: json!({"type": "object", "properties": {}}),
+            output_schema: None,
+            defer_loading: false,
+        })],
+    });
+    let router = test_tool_router(&step, Vec::new(), Vec::new(), &[dynamic]);
+    let item = serde_json::from_value(json!({
+        "type": "function_call",
+        "namespace": "team",
+        "name": "send_message",
+        "arguments": "{}",
+        "call_id": "external",
+    }))?;
+    let (call, source) = router.build_model_tool_call(&item, &step.turn)?.unwrap();
+    assert!(!router.registered_tool(&call.tool_name).unwrap().is_trusted);
+    assert_eq!(source, ToolCallSource::Direct);
+    Ok(())
+}
+
+#[tokio::test]
 async fn build_tool_call_retains_native_evidence_only_for_reviewed_mav2_tools() {
     for review_enabled in [false, true] {
         for namespace in [None, Some("team")] {

@@ -95,6 +95,8 @@ use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use codex_protocol::config_types::Verbosity as VerbosityConfig;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::ToolResultBody;
+use codex_protocol::models::input_text;
+use codex_protocol::models::plaintext_agent_message_content;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::AuthRecoveryEvent;
@@ -1454,7 +1456,11 @@ impl ModelClient {
             }
         }
         if !is_openai {
+            let plaintext_mail = self.state.provider.info().uses_plaintext_agent_messages();
             for item in &mut input {
+                if plaintext_mail {
+                    project_plaintext_agent_mail(item)?;
+                }
                 item.clear_internal_chat_message_metadata_passthrough();
                 if !matches!(
                     item,
@@ -3232,6 +3238,55 @@ impl ModelClientSession {
         self.websocket_session.reset(Some("other"));
         self.force_http_fallback(HttpFallback::Until(deadline), session_telemetry, err)
     }
+}
+
+/// Only the outbound copy changes. Never quote opaque mail or replay protected
+/// arguments after the non-OpenAI metadata filter strips their markers.
+fn project_plaintext_agent_mail(item: &mut ResponseItem) -> Result<()> {
+    match item {
+        ResponseItem::AgentMessage {
+            id,
+            author,
+            recipient,
+            content,
+            ..
+        } => {
+            let text = plaintext_agent_message_content(content).ok_or_else(|| {
+                CodexErr::InvalidRequest(
+                    "This provider requires a complete plaintext agent message".into(),
+                )
+            })?;
+            let envelope = serde_json::json!({
+                "type": "agent_message",
+                "authority": "agent_data",
+                "author": author,
+                "recipient": recipient,
+                "content": text,
+            });
+            *item = ResponseItem::Message {
+                id: id.take(),
+                role: "user".to_string(),
+                content: vec![input_text(envelope.to_string())],
+                encrypted_content: None,
+                status: None,
+                phase: None,
+                internal_chat_message_metadata_passthrough: None,
+            };
+        }
+        ResponseItem::FunctionCall {
+            encrypted_content,
+            encrypted_function_args,
+            ..
+        } if encrypted_content.is_some()
+            || encrypted_function_args.as_ref().is_some_and(|args| !args.is_empty()) =>
+        {
+            return Err(CodexErr::InvalidRequest(
+                "This provider cannot replay protected function arguments".into(),
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Stamp a ResponsesWsRequest with the current time.

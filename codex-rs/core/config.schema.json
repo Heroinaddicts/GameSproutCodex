@@ -3625,6 +3625,10 @@
           "description": "Whether hosted web search may access the live web.",
           "type": "boolean"
         },
+        "plaintext_agent_messages": {
+          "description": "Use ordinary Responses messages for plaintext agent mail with no argument encryption.",
+          "type": "boolean"
+        },
         "remote_compaction": {
           "allOf": [
             {

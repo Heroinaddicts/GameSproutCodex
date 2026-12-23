@@ -35,6 +35,39 @@ fn tool_search_fallback_is_only_configurable_by_the_host() {
 }
 
 #[test]
+fn plaintext_agent_mail_is_scoped_to_the_endpoint_or_an_explicit_capability() {
+    for (endpoint, expected) in [
+        ("https://api.deepseek.com", true),
+        ("https://API.DEEPSEEK.COM:443/v1/", true),
+        ("http://api.deepseek.com", false),
+        ("https://api.deepseek.com:8443", false),
+        ("https://api.deepseek.com.other.test", false),
+        ("https://api.deepseek.com@other.test", false),
+        ("https://example.test/api.deepseek.com", false),
+        ("http://127.0.0.1:6789/v1", false),
+    ] {
+        let mut provider = create_oss_provider_with_base_url(endpoint, WireApi::Responses);
+        assert_eq!(provider.uses_plaintext_agent_messages(), expected, "{endpoint}");
+        assert_eq!(provider.prefers_proactive_delegation(), expected);
+        for enabled in [true, false] {
+            let value = format!("plaintext_agent_messages = {enabled}");
+            provider.capabilities = Some(toml::from_str(&value).unwrap());
+            assert_eq!(provider.uses_plaintext_agent_messages(), enabled);
+            assert_eq!(provider.prefers_proactive_delegation(), enabled);
+            assert_eq!(toml::to_string(&provider.capabilities.unwrap()).unwrap().trim(), value);
+        }
+    }
+    let mut openai = ModelProviderInfo::create_openai_provider(None);
+    openai.capabilities = Some(ModelProviderCapabilities {
+        plaintext_agent_messages: Some(true),
+        ..Default::default()
+    });
+    assert!(!openai.uses_plaintext_agent_messages());
+    openai.requires_openai_auth = false;
+    assert!(!openai.prefers_proactive_delegation());
+}
+
+#[test]
 fn test_api_provider_applies_current_managed_residency() {
     let info = ModelProviderInfo {
         http_headers: Some(maplit::hashmap! {

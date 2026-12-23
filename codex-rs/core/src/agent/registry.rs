@@ -232,6 +232,30 @@ impl AgentRegistry {
             .collect()
     }
 
+    /// The residency list is unique and excludes the root. Never infer completion
+    /// from a subset (e.g. restored identities, an eviction, or a reserved spawn).
+    pub(super) fn matches_residents(
+        &self,
+        root: ThreadId,
+        workers: &std::collections::VecDeque<ThreadId>,
+    ) -> bool {
+        let agents = self
+            .active_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.total_count.load(Ordering::Acquire) == workers.len()
+            && agents.thread_paths.len() == workers.len() + 1
+            && agents.agent_tree.len() == agents.thread_paths.len()
+            && agents
+                .agent_tree
+                .get(AgentPath::ROOT)
+                .and_then(|metadata| metadata.agent_id)
+                == Some(root)
+            && workers
+                .iter()
+                .all(|id| *id != root && agents.thread_paths.contains_key(id))
+    }
+
     fn register_spawned_thread(&self, agent_metadata: AgentMetadata) {
         let Some(thread_id) = agent_metadata.agent_id else {
             return;

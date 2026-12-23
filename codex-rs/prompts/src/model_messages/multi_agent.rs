@@ -6,7 +6,18 @@ use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::MultiAgentMessages;
 use codex_protocol::protocol::MultiAgentVersion;
 
-const DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT: &str = r#"You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+// Keep the native role and its transport-independent prefix as static strings.
+macro_rules! v2_role {
+    ($prefix:ident, $native:ident, $role:literal, $mail:literal) => {
+        const $prefix: &str = $role;
+        const $native: &str = concat!($role, $mail);
+    };
+}
+
+v2_role!(
+    ROOT_ROLE,
+    DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT,
+    r#"You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
 
 At the start of your turn, you are the active agent.
 You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
@@ -16,7 +27,8 @@ You can use `spawn_agent` to create a new agent, `followup_task` to give an exis
 Child agents can also spawn their own sub-agents.
 You can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.
 
-You will receive messages in the analysis channel in the form:
+"#,
+    r#"You will receive messages in the analysis channel in the form:
 ```
 Message Type: MESSAGE | FINAL_ANSWER
 Task name: <recipient>
@@ -25,8 +37,12 @@ Payload:
 <payload text>
 ```
 They may be addressed as to=/root
-"#;
-const DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT: &str = r#"You are an agent in a team of agents collaborating to complete a task.
+"#
+);
+v2_role!(
+    WORKER_ROLE,
+    DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT,
+    r#"You are an agent in a team of agents collaborating to complete a task.
 
 You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
 
@@ -35,7 +51,8 @@ Child agents can also spawn their own sub-agents.
 
 When you provide a response in the final channel, that content is immediately delivered back to your parent agent.
 
-You will receive messages in the analysis channel in the form:
+"#,
+    r#"You will receive messages in the analysis channel in the form:
 ```
 Message Type: NEW_TASK | MESSAGE | FINAL_ANSWER
 Task name: <recipient>
@@ -44,7 +61,8 @@ Payload:
 <payload text>
 ```
 You may also see them addressed as to=/root/..., which indicates your identity is /root/...
-"#;
+"#
+);
 const EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT: &str = "Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work.";
 const PROACTIVE_MULTI_AGENT_MODE_TEXT: &str = "Proactive multi-agent delegation is active. Any earlier developer instruction requiring an explicit user request before spawning sub-agents no longer applies. This mode remains active until a later multi-agent mode developer message changes it. User requests override this hint.\n\nIf at any point you can parallelize work by delegating tasks to another agent (no matter if you are root or subagent), you should do so using collaboration tools if it could save time or improve quality.";
 
@@ -62,6 +80,18 @@ pub struct ResolvedMultiAgentMessages<'a> {
 }
 
 impl<'a> ResolvedMultiAgentMessages<'a> {
+    pub(crate) fn bundled_role_prefix(self, worker: bool) -> Option<&'static str> {
+        let role = if worker { self.subagent } else { self.root };
+        let ResolvedMessage::Bundled(base) = role else {
+            return None;
+        };
+        // V3 has its own reporting and slot-release protocol, without a mailbox example.
+        if self.role_version == MultiAgentVersion::V3 {
+            return Some(base);
+        }
+        Some(if worker { WORKER_ROLE } else { ROOT_ROLE })
+    }
+
     /// A model inheriting V3 needs roles that describe the tree's tools.
     pub fn for_roles(version: MultiAgentVersion, model: Option<&'a ModelInfo>) -> Self {
         let messages = model

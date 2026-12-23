@@ -8,6 +8,14 @@
 - `codex-rs` 是 AgentApp 所用 CLI 及辅助程序的源码。构建使用仓库内的工具链版本及 Cargo.lock。应在受信任的开发机上验证实际目标架构。
 - `codex-diy-desktop` 单独保存早期 Windows 桌面原型。原始文件缺少 `MainWindow` 类实现，并引用仓库外的模型启动脚本。它未接入 AgentApp，也不参与 CLI 构建和验收。请勿将其作为成品发布。
 
+## Responses 代理通信
+
+[DeepSeek Responses](https://api-docs.deepseek.com/zh-cn/guides/responses_api/) 支持普通消息，忽略未支持的输入类型。内核对 `https://api.deepseek.com` 的默认 HTTPS 端口启用明文代理通信。其他自定义 Responses 提供方只有在确认支持普通消息、协作参数为明文且不使用参数加密时，才可显式设置 `model_providers.<id>.capabilities.plaintext_agent_messages = true`。设为 `false` 可明确关闭。内置 OpenAI 和要求 OpenAI 身份认证的路径始终保留原生协议。
+
+内核只在当前受信任的原生协作调用上识别提供方省略的明文标记。任务、跟进、消息和最终回信在本地仍是原生条目。发送模型请求时，内核把完整明文收件项投影成 `user` 角色的普通消息，用 JSON 中的 `authority=agent_data`、发送者和接收者标明来源。正文属于代理数据，不能授予权限。密文和混合内容不作明文发送。
+
+同一能力还用于选择默认委派提示。显式模式、角色、工具权限、并发限制和原生调度仍然有效。该选项不会启用关闭的多代理功能，也不保证模型一定委派。
+
 ## 新检出配置
 
 从私有仓库克隆时，先确保开发机可以读取目标仓库。远端别名仅存在于本地 Git 配置中。以下命令适用于尚未配置 `upstream` 的新检出。

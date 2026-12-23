@@ -134,14 +134,24 @@ impl ToolCallRuntime {
             .create_diff_consumer(tool_name)
     }
 
-    #[instrument(level = "trace", skip_all)]
+    #[cfg(test)]
     pub(crate) fn handle_tool_call(
         self,
         call: ToolCall,
         cancellation_token: CancellationToken,
     ) -> impl std::future::Future<Output = Result<ResponseItemEnvelope, CodexErr>> {
-        let error_call = call.clone();
         let source = call.direct_source();
+        self.handle_direct_tool_call(call, source, cancellation_token)
+    }
+
+    #[instrument(level = "trace", skip_all)]
+    pub(crate) fn handle_direct_tool_call(
+        self,
+        call: ToolCall,
+        source: ToolCallSource,
+        cancellation_token: CancellationToken,
+    ) -> impl std::future::Future<Output = Result<ResponseItemEnvelope, CodexErr>> {
+        let error_call = call.clone();
         let file_backed_tool_audio = self
             .step_context
             .turn

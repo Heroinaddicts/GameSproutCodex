@@ -359,9 +359,13 @@ pub(crate) async fn handle_output_item_done(
 ) -> Result<OutputItemResult> {
     let mut output = OutputItemResult::default();
 
-    match ctx.step_context.tool_router.build_tool_call(&item) {
+    match ctx
+        .step_context
+        .tool_router
+        .build_model_tool_call(&item, &ctx.step_context.turn)
+    {
         // The model emitted a tool call; log it, persist the item immediately, and queue the tool execution.
-        Ok(Some(call)) => {
+        Ok(Some((call, source))) => {
             call_trace::received(
                 ctx.sess.thread_id,
                 &call.tool_name,
@@ -385,7 +389,7 @@ pub(crate) async fn handle_output_item_done(
             let runtime = ctx.tool_runtime.clone();
             let dispatch = |allowed: bool| -> InFlightFuture<'static> {
                 if allowed && !cancellation_token.is_cancelled() {
-                    Box::pin(runtime.handle_tool_call(call, cancellation_token))
+                    Box::pin(runtime.handle_direct_tool_call(call, source, cancellation_token))
                 } else {
                     let output = ToolCallRuntime::aborted_before_dispatch(&call);
                     Box::pin(std::future::ready(Ok(

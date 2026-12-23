@@ -728,6 +728,34 @@ other non-default provider fields are not supported"
         self.name == OPENAI_PROVIDER_NAME
     }
 
+    /// Only opt in endpoints known to lack native agent items and encrypted arguments.
+    pub fn uses_plaintext_agent_messages(&self) -> bool {
+        if self.is_openai() || self.requires_openai_auth {
+            return false;
+        }
+        self.capabilities
+            .and_then(|capabilities| capabilities.plaintext_agent_messages)
+            .unwrap_or_else(|| {
+                self.base_url
+                    .as_deref()
+                    .and_then(|url| url.parse::<http::Uri>().ok())
+                    .is_some_and(|uri| {
+                        uri.scheme_str() == Some("https")
+                            && uri.authority().is_some_and(|authority| {
+                                let host = authority.as_str();
+                                host.eq_ignore_ascii_case("api.deepseek.com")
+                                    || host.eq_ignore_ascii_case("api.deepseek.com:443")
+                            })
+                    })
+            })
+    }
+
+    pub fn prefers_proactive_delegation(&self) -> bool {
+        // The default hint and the mail transport must agree. This preference
+        // neither enables agents nor overrides explicit turn or role policy.
+        self.uses_plaintext_agent_messages()
+    }
+
     pub fn supports_codex_backend_routes(&self) -> bool {
         self.is_openai()
             && self.base_url.as_deref().is_none_or(|base_url| {

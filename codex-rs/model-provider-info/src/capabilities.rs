@@ -17,6 +17,9 @@ pub struct ModelProviderCapabilities {
     pub cyber_access_programs: Option<bool>,
     /// Whether hosted web search may access the live web.
     pub external_web_access: Option<bool>,
+    /// Use ordinary Responses messages for plaintext agent mail with no argument encryption.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plaintext_agent_messages: Option<bool>,
     /// Remote context-compaction protocol; omission preserves provider defaults.
     pub remote_compaction: Option<RemoteCompactionSupport>,
     /// A trusted host can opt its Codex endpoint into tool search on a catalog miss.
