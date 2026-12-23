@@ -145,17 +145,44 @@ async fn client_reads_only_the_loaded_roots_native_board() -> anyhow::Result<()>
         .context("worker")?;
     let requests = mock.requests();
     assert_eq!(requests.len(), 4);
+    let mut root_requests = Vec::new();
     for request in &requests {
-        for tool in MessageBoardTool::DISCUSSION {
-            assert!(request.tool_by_name(namespace, tool.name()).is_some());
+        let metadata = &request.body_json()["client_metadata"];
+        let id = metadata["thread_id"].as_str().context("request thread id")?;
+        let is_root = id == root.as_str();
+        if is_root {
+            assert!(metadata.get("x-codex-parent-thread-id").is_none());
+            root_requests.push(request);
+        } else {
+            assert_eq!(id, child.as_str());
+            assert_eq!(
+                metadata["x-codex-parent-thread-id"].as_str(),
+                Some(root.as_str())
+            );
         }
-        assert!(request.tool_by_name(namespace, "send_message").is_some());
+        for tool in MessageBoardTool::DISCUSSION {
+            assert!(
+                request.tool_by_name(namespace, tool.name()).is_some(),
+                "missing {} on {id}",
+                tool.name()
+            );
+        }
+        // The mock model lacks V2 delegation metadata. Both threads share
+        // the board, but only the root gets direct collaboration tools.
+        assert_eq!(
+            request.tool_by_name(namespace, "send_message").is_some(),
+            is_root,
+            "direct messaging on {id}"
+        );
     }
+    assert_eq!(root_requests.len(), 3);
     let post: Value = serde_json::from_str(
-        &requests[1]
+        &root_requests[1]
             .function_call_output_text("publish")
             .context("post receipt")?,
     )?;
+    assert_eq!(post["channel_name"], "design");
+    assert_eq!(post["author"], "/root");
     let message = json!({"message_id":post["message_id"]});
     let discussion = json!({"thread_id":post["thread_id"]});
     let other = app
@@ -170,6 +197,7 @@ async fn client_reads_only_the_loaded_roots_native_board() -> anyhow::Result<()>
     let before = read_board(&mut app, &root, "get_channels", json!({})).await?;
     assert_eq!(before["results"][0]["channel_name"], "design");
     assert_eq!(before["results"][0]["message_count"], 1);
+    assert_eq!(before["results"][0]["last_message_id"], post["message_id"]);
     for (write, arguments) in [
         ("create_channel", json!({"channel_name":"separate"})),
         ("post", json!({"channel_name":"design","text":"Not allowed."})),
@@ -208,16 +236,24 @@ async fn client_reads_only_the_loaded_roots_native_board() -> anyhow::Result<()>
         .with_codex_home(home.path())
         .build_initialized()
         .await?;
-    let id = app.send_raw_request("thread/loaded/list", Some(json!({}))).await?;
+    let id = app
+        .send_raw_request("thread/loaded/list", Some(json!({})))
+        .await?;
     let cold: Value = app.read_response(id).await?;
     assert_eq!(cold["data"], json!([]));
     reject_board(&mut app, &root, "get_channels", json!({})).await?;
-    let id = app.send_raw_request("thread/loaded/list", Some(json!({}))).await?;
+    let id = app
+        .send_raw_request("thread/loaded/list", Some(json!({})))
+        .await?;
     assert_eq!(app.read_response::<Value>(id).await?, cold);
     let id = app
-        .send_raw_request("thread/resume", Some(json!({"threadId":root})))
+        .send_raw_request(
+            "thread/resume",
+            Some(json!({"threadId":root,"excludeTurns":true})),
+        )
         .await?;
-    let _: Value = app.read_response(id).await?;
+    let resumed: Value = app.read_response(id).await?;
+    assert_eq!(resumed["thread"]["id"].as_str(), Some(root.as_str()));
     assert_eq!(
         read_board(&mut app, &root, "read_post", message).await?,
         content
@@ -225,7 +261,8 @@ async fn client_reads_only_the_loaded_roots_native_board() -> anyhow::Result<()>
     let id = app
         .send_raw_request("thread/unsubscribe", Some(json!({"threadId":root})))
         .await?;
-    let _: Value = app.read_response(id).await?;
+    let unsubscribed: Value = app.read_response(id).await?;
+    assert_eq!(unsubscribed["status"], "unsubscribed");
     reject_board(&mut app, &root, "get_channels", json!({})).await?;
     assert_eq!(mock.requests().len(), 4);
     Ok(())
