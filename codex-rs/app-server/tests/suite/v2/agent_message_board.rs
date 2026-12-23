@@ -4,11 +4,13 @@ use super::connection_handling_websocket as websocket;
 use anyhow::Context;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
+use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::UserInput;
 use codex_features::Feature;
+use codex_message_board::MessageBoardTool;
 use codex_message_board_mcp::AppServerNotifications;
 use codex_message_board_mcp::launch_in_memory_with_app_server;
 use codex_protocol::AgentPath;
@@ -26,6 +28,208 @@ use tokio::time::timeout;
 
 #[path = "../../../../message-board/tests/common/mod.rs"]
 mod board_host;
+
+async fn read_board(
+    app: &mut TestAppServer,
+    thread: &str,
+    operation: &str,
+    arguments: Value,
+) -> anyhow::Result<Value> {
+    let id = app
+        .send_raw_request(
+            "thread/messageBoard/read",
+            Some(json!({"threadId":thread,"operation":operation,"arguments":arguments})),
+        )
+        .await?;
+    let response: Value = app.read_response(id).await?;
+    response.get("result").cloned().context("board result")
+}
+
+async fn reject_board(
+    app: &mut TestAppServer,
+    thread: &str,
+    operation: &str,
+    arguments: Value,
+) -> anyhow::Result<()> {
+    let id = app
+        .send_raw_request(
+            "thread/messageBoard/read",
+            Some(json!({"threadId":thread,"operation":operation,"arguments":arguments})),
+        )
+        .await?;
+    let error = app
+        .read_stream_until_error_message(RequestId::Integer(id))
+        .await?;
+    assert_eq!(error.error.code, -32600);
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_reads_only_the_loaded_roots_native_board() -> anyhow::Result<()> {
+    let server = responses::start_mock_server().await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .enable_feature(Feature::AgentMessageBoard)
+        .disable_feature(Feature::CodeMode)
+        .disable_feature(Feature::CodeModeOnly)
+        .with_extra_config("[features.multi_agent_v2]\nenabled = true")
+        .write(home.path())?;
+    let namespace = "collaboration";
+    let finish = |id| {
+        responses::sse(vec![
+            responses::ev_assistant_message(id, "Done."),
+            responses::ev_completed(id),
+        ])
+    };
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_function_call_with_namespace(
+                    "publish",
+                    namespace,
+                    "post",
+                    r#"{"new_channel_name":"design","text":"Shared decision."}"#,
+                ),
+                responses::ev_completed("post"),
+            ]),
+            responses::sse(vec![
+                responses::ev_function_call_with_namespace(
+                    "spawn",
+                    namespace,
+                    "spawn_agent",
+                    r#"{"task_name":"worker","message":"Say ready.","fork_turns":"none"}"#,
+                ),
+                responses::ev_completed("spawn"),
+            ]),
+            finish("first"),
+            finish("second"),
+        ],
+    )
+    .await;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let root = app
+        .start_thread(ThreadStartParams::default())
+        .await?
+        .thread
+        .id;
+    let id = app
+        .send_turn_start_request(TurnStartParams {
+            thread_id: root.clone(),
+            input: vec![UserInput::Text {
+                text: "Post a decision and spawn a worker.".into(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    let _: TurnStartResponse = app.read_response(id).await?;
+    let mut completed = Vec::new();
+    for _ in 0..2 {
+        let event = timeout(
+            Duration::from_secs(60),
+            app.read_stream_until_notification_message("turn/completed"),
+        )
+        .await??;
+        let params = event.params.context("completion params")?;
+        assert_eq!(params["turn"]["status"], "completed");
+        completed.push(params["threadId"].as_str().context("thread id")?.to_string());
+    }
+    assert!(completed.contains(&root));
+    let child = completed
+        .iter()
+        .find(|id| **id != root)
+        .context("worker")?;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        for tool in MessageBoardTool::DISCUSSION {
+            assert!(request.tool_by_name(namespace, tool.name()).is_some());
+        }
+        assert!(request.tool_by_name(namespace, "send_message").is_some());
+    }
+    let post: Value = serde_json::from_str(
+        &requests[1]
+            .function_call_output_text("publish")
+            .context("post receipt")?,
+    )?;
+    let message = json!({"message_id":post["message_id"]});
+    let discussion = json!({"thread_id":post["thread_id"]});
+    let other = app
+        .start_thread(ThreadStartParams::default())
+        .await?
+        .thread
+        .id;
+    reject_board(&mut app, child, "get_channels", json!({})).await?;
+    reject_board(&mut app, &other, "read_post", message.clone()).await?;
+    reject_board(&mut app, &other, "read_thread", discussion.clone()).await?;
+    reject_board(&mut app, &root, "get_channels", json!({"cwd":"."})).await?;
+    let before = read_board(&mut app, &root, "get_channels", json!({})).await?;
+    assert_eq!(before["results"][0]["channel_name"], "design");
+    assert_eq!(before["results"][0]["message_count"], 1);
+    for (write, arguments) in [
+        ("create_channel", json!({"channel_name":"separate"})),
+        ("post", json!({"channel_name":"design","text":"Not allowed."})),
+        ("subscribe", json!({"channel_name":"design"})),
+        ("unsubscribe", json!({"channel_name":"design"})),
+    ] {
+        reject_board(&mut app, &root, write, arguments).await?;
+    }
+    let channels = read_board(&mut app, &root, "get_channels", json!({})).await?;
+    assert_eq!(channels, before);
+    assert_eq!(channels["n_returned"], 1);
+    assert_eq!(channels["results"][0]["message_count"], 1);
+    let threads = read_board(
+        &mut app,
+        &root,
+        "list_threads",
+        json!({"channel_name":"design"}),
+    )
+    .await?;
+    assert_eq!(threads["results"][0]["thread_id"], post["thread_id"]);
+    let posts = read_board(
+        &mut app,
+        &root,
+        "search_posts",
+        json!({"query":"decision"}),
+    )
+    .await?;
+    assert_eq!(posts["results"][0]["message_id"], post["message_id"]);
+    let replies = read_board(&mut app, &root, "read_thread", discussion).await?;
+    assert_eq!(replies["root_post"]["author"], "/root");
+    let content = read_board(&mut app, &root, "read_post", message.clone()).await?;
+    assert_eq!(content["text"], "Shared decision.");
+    assert!(app.shutdown_gracefully().await?.success());
+
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let id = app.send_raw_request("thread/loaded/list", Some(json!({}))).await?;
+    let cold: Value = app.read_response(id).await?;
+    assert_eq!(cold["data"], json!([]));
+    reject_board(&mut app, &root, "get_channels", json!({})).await?;
+    let id = app.send_raw_request("thread/loaded/list", Some(json!({}))).await?;
+    assert_eq!(app.read_response::<Value>(id).await?, cold);
+    let id = app
+        .send_raw_request("thread/resume", Some(json!({"threadId":root})))
+        .await?;
+    let _: Value = app.read_response(id).await?;
+    assert_eq!(
+        read_board(&mut app, &root, "read_post", message).await?,
+        content
+    );
+    let id = app
+        .send_raw_request("thread/unsubscribe", Some(json!({"threadId":root})))
+        .await?;
+    let _: Value = app.read_response(id).await?;
+    reject_board(&mut app, &root, "get_channels", json!({})).await?;
+    assert_eq!(mock.requests().len(), 4);
+    Ok(())
+}
 
 #[test_case::test_case(None, "collaboration"; "default_namespace")]
 #[test_case::test_case(Some("agents"), "agents"; "configured_namespace")]

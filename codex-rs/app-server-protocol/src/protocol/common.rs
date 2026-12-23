@@ -678,6 +678,12 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadPredictionRequestResponse,
     },
+    #[experimental("thread/messageBoard/read")]
+    ThreadMessageBoardRead => "thread/messageBoard/read" {
+        params: v2::ThreadMessageBoardReadParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadMessageBoardReadResponse,
+    },
     ThreadGoalSet => "thread/goal/set" {
         params: v2::ThreadGoalSetParams,
         serialization: thread_id(params.thread_id),

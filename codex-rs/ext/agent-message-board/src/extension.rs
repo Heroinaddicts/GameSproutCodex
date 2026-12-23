@@ -4,6 +4,7 @@
 //! and emit a warning; a disabled factory does not open storage.
 //! Tool namespaces follow the host's configuration at runtime startup.
 
+use codex_agent_message_board_client::RemoteAgentMessageBoard;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionEventSink;
 use codex_extension_api::ExtensionFuture;
@@ -16,6 +17,7 @@ use codex_message_board::AgentMessageBoard;
 use codex_message_board::LocalBoardConnection;
 use codex_message_board::MessageBoardTool;
 use codex_message_board::message_board_tools;
+use codex_message_board::read_discussion;
 use codex_protocol::AgentPath;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
@@ -24,6 +26,8 @@ use codex_protocol::error::Result;
 use codex_protocol::openai_models::MultiAgentToolMessages;
 use codex_tools::ToolExecutor;
 use futures::future::BoxFuture;
+use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 type BoardFactory<C> = dyn for<'a> Fn(
@@ -46,6 +50,36 @@ struct Binding {
     caller: ThreadId,
     path: AgentPath,
     namespace: Option<String>,
+}
+
+/// Use only the automatic board already bound to this tree's real root.
+/// A client may not select a different actor, connected board or remote host.
+pub async fn read_root_board(
+    store: &ExtensionData,
+    root: ThreadId,
+    operation: &str,
+    arguments: &HashMap<String, Value>,
+) -> Result<Value> {
+    let binding = store
+        .get::<Binding>()
+        .filter(|binding| {
+            binding.caller == root
+                && binding.path == AgentPath::root()
+                && binding.board.identity() == SessionId::from(root)
+                && store.get::<LocalBoardConnection>().is_none()
+                && store.get::<RemoteAgentMessageBoard>().is_none()
+        })
+        .ok_or_else(|| CodexErr::InvalidRequest("no local root board binding".into()))?;
+    let raw = serde_json::to_string(arguments)
+        .map_err(|_| CodexErr::InvalidRequest("invalid board arguments".into()))?;
+    read_discussion(
+        binding.board.as_ref(),
+        binding.caller,
+        &binding.path,
+        operation,
+        &raw,
+    )
+    .await
 }
 
 impl<C: Sync> ThreadLifecycleContributor<C> for BoardExtension<C> {

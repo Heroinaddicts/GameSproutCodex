@@ -925,6 +925,25 @@ pub struct ThreadUnarchiveParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadSetNameResponse {}
 
+/// Read a subscribed root's existing discussion board without starting a turn.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct ThreadMessageBoardReadParams {
+    pub thread_id: String,
+    /// get_channels, list_threads, search_posts, read_thread or read_post.
+    pub operation: String,
+    /// Native board arguments, including the query's opaque cursor when paging.
+    pub arguments: HashMap<String, JsonValue>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadMessageBoardReadResponse {
+    pub result: JsonValue,
+}
+
 v2_enum_from_core! {
     pub enum ThreadGoalStatus from CoreThreadGoalStatus {
         Active,

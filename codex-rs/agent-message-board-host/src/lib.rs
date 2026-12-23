@@ -13,6 +13,7 @@ use chrono::Utc;
 use codex_agent_message_board_client::RemoteAgentMessageBoard;
 use codex_agent_message_board_extension::BoardBackend;
 use codex_agent_message_board_extension::local_board_options;
+pub use codex_agent_message_board_extension::read_root_board;
 use codex_core::CodexThread;
 use codex_core::MULTI_AGENT_V2_NAMESPACE_DESCRIPTION;
 use codex_core::ThreadManager;

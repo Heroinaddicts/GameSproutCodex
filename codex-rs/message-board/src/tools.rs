@@ -141,6 +141,179 @@ impl ToolExecutor for BoardTool {
     }
 }
 
+/// Read via the same bounded queries as the agent discussion tools, without
+/// a tool invocation, a mutation path, or synthetic turn and call identities.
+pub async fn read_discussion(
+    board: &dyn AgentMessageBoard,
+    caller: ThreadId,
+    caller_path: &AgentPath,
+    operation: &str,
+    raw: &str,
+) -> codex_protocol::error::Result<Value> {
+    let invalid = || codex_protocol::error::CodexErr::InvalidRequest("invalid board query".into());
+    let tool = MessageBoardTool::DISCUSSION
+        .into_iter()
+        .find(|tool| tool.name() == operation && MessageBoardTool::READ_ONLY.contains(tool))
+        .ok_or_else(invalid)?;
+    if raw.len() > MAX_TOOL_ARGUMENT_KIB * 1024 {
+        return Err(invalid());
+    }
+    execute_read(board, caller, caller_path, tool, raw, MAX_TOOL_RESPONSE_BYTES)
+        .await
+        .map_err(|_| invalid())
+}
+
+async fn execute_read(
+    board: &dyn AgentMessageBoard,
+    caller: ThreadId,
+    caller_path: &AgentPath,
+    tool: MessageBoardTool,
+    raw: &str,
+    budget: usize,
+) -> Result<Value, BoardToolError> {
+    let page_limit = |limit: Option<NonZeroU32>| limit.map_or(20, NonZeroU32::get).min(50);
+    let preview_limit =
+        |limit: Option<NonZeroU32>| limit.map_or(1000, NonZeroU32::get).min(20_000);
+    let page = |limit, cursor, scale| PageRequest {
+        limit: nonzero(limit / scale),
+        cursor,
+    };
+    let direction = |recent_first: Option<bool>| {
+        if recent_first.unwrap_or(true) {
+            SortDirection::NewestFirst
+        } else {
+            SortDirection::OldestFirst
+        }
+    };
+    match tool {
+        MessageBoardTool::GetChannels | MessageBoardTool::GetChannelNames => {
+            let arguments::GetChannels {
+                query,
+                recent_first,
+                limit,
+                cursor,
+            } = serde_json::from_str(raw).map_err(model_error)?;
+            let limit = page_limit(limit);
+            let list = |scale| {
+                let request = ChannelQuery {
+                    query: query.clone(),
+                    direction: direction(recent_first),
+                    page: page(limit, cursor.clone(), scale),
+                };
+                board.list_channels(caller, request)
+            };
+            if tool == MessageBoardTool::GetChannelNames {
+                bounded_read(budget, limit, |scale| {
+                    let listing = list(scale);
+                    Box::pin(async move {
+                        let page = listing.await?.channels;
+                        Ok(Page {
+                            results: page
+                                .results
+                                .into_iter()
+                                .map(|channel| json!({ "channel_name": channel.channel_name }))
+                                .collect(),
+                            next_cursor: page.next_cursor,
+                        })
+                    })
+                })
+                .await
+            } else {
+                bounded_read(budget, limit, list).await
+            }
+        }
+        MessageBoardTool::ListThreads => {
+            let arguments::ListThreads {
+                channel_name,
+                sort,
+                recent_first,
+                limit,
+                cursor,
+                max_chars_per_post,
+            } = serde_json::from_str(raw).map_err(model_error)?;
+            let limit = page_limit(limit);
+            let max_chars_per_post = preview_limit(max_chars_per_post);
+            bounded_read(budget, limit.max(max_chars_per_post), |scale| {
+                let request = ThreadQuery {
+                    channel_name: channel_name.clone(),
+                    sort: sort.unwrap_or(ThreadSort::Created),
+                    direction: direction(recent_first),
+                    max_chars_per_post: nonzero(max_chars_per_post / scale),
+                    page: page(limit, cursor.clone(), scale),
+                };
+                board.list_threads(caller, request)
+            })
+            .await
+        }
+        MessageBoardTool::SearchPosts => {
+            let arguments::SearchPosts {
+                channel_name,
+                query,
+                after_message_id,
+                author,
+                limit,
+                cursor,
+                max_chars_per_post,
+            } = serde_json::from_str(raw).map_err(model_error)?;
+            let author = author
+                .map(|path| caller_path.resolve(&path))
+                .transpose()
+                .map_err(model_error)?;
+            let limit = page_limit(limit);
+            let max_chars_per_post = preview_limit(max_chars_per_post);
+            bounded_read(budget, limit.max(max_chars_per_post), |scale| {
+                let request = PostQuery {
+                    channel_name: channel_name.clone(),
+                    query: query.clone(),
+                    after_message_id,
+                    author: author.clone(),
+                    max_chars_per_post: nonzero(max_chars_per_post / scale),
+                    page: page(limit, cursor.clone(), scale),
+                };
+                board.search_posts(caller, request)
+            })
+            .await
+        }
+        MessageBoardTool::ReadThread => {
+            let arguments::ReadThread {
+                thread_id,
+                limit,
+                cursor,
+                max_chars_per_post,
+            } = serde_json::from_str(raw).map_err(model_error)?;
+            let limit = page_limit(limit);
+            let max_chars_per_post = preview_limit(max_chars_per_post);
+            bounded_read(budget, limit.max(max_chars_per_post), |scale| {
+                let request = ReadThreadRequest {
+                    thread_id,
+                    max_chars_per_post: nonzero(max_chars_per_post / scale),
+                    page: page(limit, cursor.clone(), scale),
+                };
+                board.read_thread(caller, request)
+            })
+            .await
+        }
+        MessageBoardTool::ReadPost => {
+            let arguments::ReadPost {
+                message_id,
+                offset_chars,
+                limit_chars,
+            } = serde_json::from_str(raw).map_err(model_error)?;
+            let limit_chars = limit_chars.map_or(20_000, NonZeroU32::get).min(20_000);
+            bounded_read(budget, limit_chars, |scale| {
+                let request = ReadPostRequest {
+                    message_id,
+                    offset_chars: offset_chars.unwrap_or_default(),
+                    limit_chars: nonzero(limit_chars / scale),
+                };
+                board.read_post(caller, request)
+            })
+            .await
+        }
+        _ => Err(model_error("not a board query").into()),
+    }
+}
+
 impl BoardTool {
     async fn execute(
         &self,
@@ -149,20 +322,6 @@ impl BoardTool {
         budget: usize,
     ) -> Result<Value, BoardToolError> {
         let caller = self.caller;
-        let page_limit = |limit: Option<NonZeroU32>| limit.map_or(20, NonZeroU32::get).min(50);
-        let preview_limit =
-            |limit: Option<NonZeroU32>| limit.map_or(1000, NonZeroU32::get).min(20_000);
-        let page = |limit, cursor, scale| PageRequest {
-            limit: nonzero(limit / scale),
-            cursor,
-        };
-        let direction = |recent_first: Option<bool>| {
-            if recent_first.unwrap_or(true) {
-                SortDirection::NewestFirst
-            } else {
-                SortDirection::OldestFirst
-            }
-        };
         let board = &self.board;
         match self.tool {
             MessageBoardTool::UpsertChannel => {
@@ -200,130 +359,6 @@ impl BoardTool {
                         )
                         .await,
                 )
-            }
-            MessageBoardTool::GetChannels | MessageBoardTool::GetChannelNames => {
-                let arguments::GetChannels {
-                    query,
-                    recent_first,
-                    limit,
-                    cursor,
-                } = serde_json::from_str(raw).map_err(model_error)?;
-                let limit = page_limit(limit);
-                let list = |scale| {
-                    let request = ChannelQuery {
-                        query: query.clone(),
-                        direction: direction(recent_first),
-                        page: page(limit, cursor.clone(), scale),
-                    };
-                    board.list_channels(caller, request)
-                };
-                if self.tool == MessageBoardTool::GetChannelNames {
-                    bounded_read(budget, limit, |scale| {
-                        let listing = list(scale);
-                        Box::pin(async move {
-                            let page = listing.await?.channels;
-                            Ok(Page {
-                                results: page
-                                    .results
-                                    .into_iter()
-                                    .map(|channel| json!({ "channel_name": channel.channel_name }))
-                                    .collect(),
-                                next_cursor: page.next_cursor,
-                            })
-                        })
-                    })
-                    .await
-                } else {
-                    bounded_read(budget, limit, list).await
-                }
-            }
-            MessageBoardTool::ListThreads => {
-                let arguments::ListThreads {
-                    channel_name,
-                    sort,
-                    recent_first,
-                    limit,
-                    cursor,
-                    max_chars_per_post,
-                } = serde_json::from_str(raw).map_err(model_error)?;
-                let limit = page_limit(limit);
-                let max_chars_per_post = preview_limit(max_chars_per_post);
-                bounded_read(budget, limit.max(max_chars_per_post), |scale| {
-                    let request = ThreadQuery {
-                        channel_name: channel_name.clone(),
-                        sort: sort.unwrap_or(ThreadSort::Created),
-                        direction: direction(recent_first),
-                        max_chars_per_post: nonzero(max_chars_per_post / scale),
-                        page: page(limit, cursor.clone(), scale),
-                    };
-                    board.list_threads(caller, request)
-                })
-                .await
-            }
-            MessageBoardTool::SearchPosts => {
-                let arguments::SearchPosts {
-                    channel_name,
-                    query,
-                    after_message_id,
-                    author,
-                    limit,
-                    cursor,
-                    max_chars_per_post,
-                } = serde_json::from_str(raw).map_err(model_error)?;
-                let author = author
-                    .map(|path| self.caller_path.resolve(&path))
-                    .transpose()
-                    .map_err(model_error)?;
-                let limit = page_limit(limit);
-                let max_chars_per_post = preview_limit(max_chars_per_post);
-                bounded_read(budget, limit.max(max_chars_per_post), |scale| {
-                    let request = PostQuery {
-                        channel_name: channel_name.clone(),
-                        query: query.clone(),
-                        after_message_id,
-                        author: author.clone(),
-                        max_chars_per_post: nonzero(max_chars_per_post / scale),
-                        page: page(limit, cursor.clone(), scale),
-                    };
-                    board.search_posts(caller, request)
-                })
-                .await
-            }
-            MessageBoardTool::ReadThread => {
-                let arguments::ReadThread {
-                    thread_id,
-                    limit,
-                    cursor,
-                    max_chars_per_post,
-                } = serde_json::from_str(raw).map_err(model_error)?;
-                let limit = page_limit(limit);
-                let max_chars_per_post = preview_limit(max_chars_per_post);
-                bounded_read(budget, limit.max(max_chars_per_post), |scale| {
-                    let request = ReadThreadRequest {
-                        thread_id,
-                        max_chars_per_post: nonzero(max_chars_per_post / scale),
-                        page: page(limit, cursor.clone(), scale),
-                    };
-                    board.read_thread(caller, request)
-                })
-                .await
-            }
-            MessageBoardTool::ReadPost => {
-                let arguments::ReadPost {
-                    message_id,
-                    offset_chars,
-                    limit_chars,
-                } = serde_json::from_str(raw).map_err(model_error)?;
-                let limit_chars = limit_chars.map_or(20_000, NonZeroU32::get).min(20_000);
-                bounded_read(budget, limit_chars, |scale| {
-                    let request = ReadPostRequest {
-                        message_id,
-                        offset_chars: offset_chars.unwrap_or_default(),
-                        limit_chars: nonzero(limit_chars / scale),
-                    };
-                    board.read_post(caller, request)
-                })
-                .await
             }
             MessageBoardTool::Subscribe | MessageBoardTool::Unsubscribe => {
                 let arguments::Subscription {
@@ -430,6 +465,7 @@ impl BoardTool {
                         .await
                 })
             }
+            tool => execute_read(board.as_ref(), caller, &self.caller_path, tool, raw, budget).await,
         }
     }
 

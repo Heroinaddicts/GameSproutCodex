@@ -224,10 +224,19 @@ pub(crate) async fn prepare(
                 .subagent_limit_override(),
             config.features.enabled(Feature::ConfigTools),
         );
-        if config.model_provider.uses_plaintext_agent_messages()
-            && let Some(role) = &mut hints.subagent
-        {
-            role.use_agent_data(child_multi_agent_messages, &spawn_source, /*proactive*/ false);
+        if let Some(role) = &mut hints.subagent {
+            if config.model_provider.uses_plaintext_agent_messages() {
+                role.use_agent_data(child_multi_agent_messages, &spawn_source);
+            }
+            // A full-history child has no finalized router yet. Its first
+            // sampling step can advertise the tools actually exposed to it.
+            role.apply_tool_guidance(
+                child_multi_agent_messages,
+                &spawn_source,
+                /*proactive*/ false,
+                config.multi_agent_v2.tool_namespace.as_deref(),
+                |_| false,
+            );
         }
         Some(hints)
     } else {

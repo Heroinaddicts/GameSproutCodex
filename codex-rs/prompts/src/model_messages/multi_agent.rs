@@ -20,12 +20,7 @@ v2_role!(
     r#"You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
 
 At the start of your turn, you are the active agent.
-You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
-All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
-
-You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent without triggering a turn.
-Child agents can also spawn their own sub-agents.
-You can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.
+Agents can have different tools. Use only the tools declared for your current step.
 
 "#,
     r#"You will receive messages in the analysis channel in the form:
@@ -44,10 +39,7 @@ v2_role!(
     DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT,
     r#"You are an agent in a team of agents collaborating to complete a task.
 
-You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
-
-You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent.
-Child agents can also spawn their own sub-agents.
+Work within the assignment addressed to you. Use only your own declared tools and report any missing inputs or permissions.
 
 When you provide a response in the final channel, that content is immediately delivered back to your parent agent.
 
@@ -114,8 +106,8 @@ impl<'a> ResolvedMultiAgentMessages<'a> {
         let mode = messages.and_then(|messages| messages.mode.as_ref());
         let (root, subagent) = if role_version == MultiAgentVersion::V3 {
             (
-                "You are `/root`. Use `spawn_agent` to delegate work. If using a shared channel, tell workers where to report results. Use `stop_agent` to stop a worker when its work is no longer needed.",
-                "You are a worker. Your parent does not automatically receive your final answer. Report your result to your parent, then call `stop_agent` with your own canonical path to release your slot.",
+                "You are `/root`. Agree with workers on where to report results.",
+                "You are a worker. Your parent does not automatically receive your final answer. Report your result to your parent using the agreed channel.",
             )
         } else {
             (

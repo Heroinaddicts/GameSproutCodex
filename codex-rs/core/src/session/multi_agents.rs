@@ -10,6 +10,7 @@ use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use codex_tools::ToolName;
 
 const HOSTED_MULTI_AGENT_SKILL_GUIDANCE: &str = "Before calling any multi-agent tool, read the full multi-agent skill using its listed package locator. Skip the read only if the full skill text is already in your current context. If the read fails, make note of the blocker.";
 
@@ -45,14 +46,32 @@ pub(super) fn usage_hint_text(
         SessionSource::Internal(_) | SessionSource::SubAgent(_) => None,
     }?;
     if turn_context.provider.info().uses_plaintext_agent_messages() {
-        let proactive = !source.is_non_root_agent()
-            && matches!(
-                effective_multi_agent_mode(step_context),
-                Some(MultiAgentMode::Proactive)
-            );
-        role.use_agent_data(multi_agent_messages, source, proactive);
+        role.use_agent_data(multi_agent_messages, source);
     }
+    let proactive = !source.is_non_root_agent()
+        && matches!(
+            effective_multi_agent_mode(step_context),
+            Some(MultiAgentMode::Proactive)
+        );
+    role.apply_tool_guidance(
+        multi_agent_messages,
+        source,
+        proactive,
+        turn_context.config.multi_agent_v2.tool_namespace.as_deref(),
+        |name| exposes_native_tool(step_context, name),
+    );
     Some(role)
+}
+
+// The board is a built-in extension on the collaboration namespace. A client
+// dynamic tool or MCP server can use the same names without exposing the board.
+fn exposes_native_tool(step: &StepContext, name: &str) -> bool {
+    let config = &step.turn.config.multi_agent_v2;
+    let name = ToolName::new(config.tool_namespace.clone(), name);
+    step.tool_router
+        .registered_tool(&name)
+        .is_some_and(|tool| !tool.runtime.is_third_party_tool())
+        && step.tool_router.exposes_tool(&name)
 }
 
 pub(crate) fn resolve_usage_hints(
@@ -123,13 +142,19 @@ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<M
     } else {
         ResolvedModelMessages::from_model(&settings.model_info)
     };
-    resolve_mode(
+    let mode = resolve_mode(
         config,
         model_messages.multi_agent(),
         &turn_context.session_source,
         settings.effective_reasoning_effort(),
         turn_context.provider.info().prefers_proactive_delegation(),
-    )
+    )?;
+    // A worker can inherit V2 without inheriting its parent's tool plan.
+    // Keep explicit policy text but never suggest unavailable delegation.
+    if mode == MultiAgentMode::Proactive && !exposes_native_tool(step_context, "spawn_agent") {
+        return None;
+    }
+    Some(mode)
 }
 
 fn resolve_mode(
@@ -199,8 +224,43 @@ fn resolve_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::ContextualUserFragment;
+    use crate::session::tests::make_session_and_context;
+    use crate::session::tests::update_turn_settings_for_test;
     use codex_protocol::ThreadId;
+    use codex_protocol::protocol::MultiAgentVersion;
     use pretty_assertions::assert_eq;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn worker_with_no_exposed_tools_does_not_inherit_delegation_or_board_access() {
+        let (_session, mut turn) = make_session_and_context().await;
+        turn.multi_agent_version = MultiAgentVersion::V2;
+        turn.session_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: ThreadId::new(),
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: None,
+        });
+        Arc::make_mut(&mut turn.config).multi_agent_v2 = MultiAgentV2Config::default();
+        update_turn_settings_for_test(&mut turn, |settings| {
+            *settings = settings.with_effort(&ReasoningEffort::Ultra);
+            Arc::make_mut(&mut settings.model_info).model_messages = None;
+        });
+        // This fixture has a real empty router, independent of configuration.
+        let step = StepContext::for_test(Arc::new(turn));
+        assert_eq!(effective_multi_agent_mode(&step), None);
+        let role = usage_hint_text(&step, None)
+            .expect("worker role")
+            .body()
+            .into_text()
+            .expect("role text");
+        assert!(role.contains("parent agent"));
+        for name in ["spawn_agent", "send_message", "wait_agent", "read_post", "fork_turns"] {
+            assert!(!role.contains(name), "unavailable tool guidance for {name}");
+        }
+    }
 
     #[test]
     fn provider_default_only_changes_the_native_root() {

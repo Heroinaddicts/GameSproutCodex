@@ -1536,6 +1536,11 @@ impl MessageProcessor {
                     .thread_set_name(request_id.clone(), params)
                     .await
             }
+            ClientRequest::ThreadMessageBoardRead { params, .. } => {
+                self.thread_processor
+                    .thread_message_board_read(&request_id, params)
+                    .await
+            }
             ClientRequest::ThreadGoalSet { params, .. } => {
                 self.thread_goal_processor
                     .thread_goal_set(request_id.clone(), params)

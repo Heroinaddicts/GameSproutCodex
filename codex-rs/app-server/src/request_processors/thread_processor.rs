@@ -40,6 +40,8 @@ use codex_app_server_protocol::ThreadItemsListAnchor;
 use codex_app_server_protocol::ThreadItemsListCursor;
 use codex_app_server_protocol::ThreadItemsListPage;
 use codex_app_server_protocol::ThreadListRows;
+use codex_app_server_protocol::ThreadMessageBoardReadParams;
+use codex_app_server_protocol::ThreadMessageBoardReadResponse;
 use codex_app_server_protocol::ThreadMetadataListParams;
 use codex_app_server_protocol::ThreadRevertParams;
 use codex_app_server_protocol::ThreadRevertResponse;
@@ -975,6 +977,34 @@ impl ThreadRequestProcessor {
         self.thread_background_terminals_clean_inner(request_id, params)
             .await
             .map(|response| Some(response.into()))
+    }
+
+    pub(crate) async fn thread_message_board_read(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: ThreadMessageBoardReadParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        // load_thread only resolves an existing runtime. Never resume a thread,
+        // subscribe a connection or open a board on behalf of a reader.
+        let (id, thread) = self.load_thread(&params.thread_id).await?;
+        if ThreadId::from(thread.startup_metadata().session_id) != id
+            || !self
+                .thread_state_manager
+                .subscribed_connection_ids(id)
+                .await
+                .contains(&request_id.connection_id)
+        {
+            return Err(invalid_request("board reads require a subscribed root"));
+        }
+        let result = codex_agent_message_board_host::read_root_board(
+            thread.thread_extension_data(),
+            id,
+            &params.operation,
+            &params.arguments,
+        )
+        .await
+        .map_err(|_| invalid_request("board unavailable or invalid board query"))?;
+        Ok(Some(ThreadMessageBoardReadResponse { result }.into()))
     }
 
     pub(crate) async fn thread_background_terminals_list(
