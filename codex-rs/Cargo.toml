@@ -547,7 +547,7 @@ sqlx-macros = { version = "=0.9.1", default-features = false, features = ["deriv
 sqlx-sqlite = { version = "=0.9.1", default-features = false, features = ["offline"] }
 starlark = { version = "0.14.2", default-features = false }
 string_cache = "0.11"
-strum = "0.27.2"
+strum = "0.28.0"
 strum_macros = "0.28.0"
 supports-color = "3.0.2"
 sys-locale = "0.3.2"
